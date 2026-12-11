@@ -1,0 +1,50 @@
+{
+  "total_count": 2,
+  "incomplete_results": false,
+  "items": [
+    {
+      "name": "app.py",
+      "path": "src/app.py",
+      "sha": "7c258a9869f33c1e1e1f74fbb32f07c86cb5a75b",
+      "url": "https://api.github.com/repositories/1296269/contents/src/app.py?ref=7c258a9869f33c1e1e1f74fbb32f07c86cb5a75b",
+      "git_url": "https://api.github.com/repositories/1296269/git/blobs/7c258a9869f33c1e1e1f74fbb32f07c86cb5a75b",
+      "html_url": "https://github.com/octo-org/hello-world/blob/9fb037999f264ba9a7fc6274d15fa3ae2ab98312/src/app.py",
+      "repository": {
+        "id": 1296269,
+        "full_name": "octo-org/hello-world"
+      },
+      "score": 1.0,
+      "text_matches": [
+        {
+          "object_url": "https://api.github.com/repositories/1296269/contents/src/app.py",
+          "object_type": "FileContent",
+          "property": "content",
+          "fragment": "def main():\n    print('hello')",
+          "matches": [
+            {
+              "text": "main",
+              "indices": [
+                4,
+                8
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "util.py",
+      "path": "src/util.py",
+      "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "url": "https://api.github.com/repositories/1296269/contents/src/util.py",
+      "git_url": "https://api.github.com/repositories/1296269/git/blobs/a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "html_url": "https://github.com/octo-org/hello-world/blob/9fb037999f264ba9a7fc6274d15fa3ae2ab98312/src/util.py",
+      "repository": {
+        "id": 1296269,
+        "full_name": "octo-org/hello-world"
+      },
+      "score": 0.5,
+      "text_matches": []
+    }
+  ]
+}

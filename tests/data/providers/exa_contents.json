@@ -1,0 +1,27 @@
+{
+  "requestId": "e492118ccdedcba5088bfc4357a8a125",
+  "results": [
+    {
+      "title": "asyncio.TaskGroup — Python documentation",
+      "url": "https://docs.python.org/3/library/asyncio-task.html",
+      "publishedDate": "2025-10-07T00:00:00.000Z",
+      "author": null,
+      "id": "https://docs.python.org/3/library/asyncio-task.html",
+      "text": "Coroutines and Tasks\n\nThis section outlines high-level asyncio APIs to work with coroutines and Tasks.\n\nclass asyncio.TaskGroup\nAn asynchronous context manager holding a group of tasks. Tasks can be added to the group using create_task(). All tasks are awaited when the context manager exits."
+    }
+  ],
+  "statuses": [
+    {
+      "id": "https://docs.python.org/3/library/asyncio-task.html",
+      "status": "success",
+      "source": "cached"
+    }
+  ],
+  "costDollars": {
+    "total": 0.001,
+    "contents": {
+      "text": 0.001
+    }
+  },
+  "searchTime": 95.2
+}

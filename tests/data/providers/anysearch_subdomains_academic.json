@@ -1,0 +1,16 @@
+{
+  "code": 0,
+  "message": "success",
+  "request_id": "as-req-cat-0001",
+  "data": {
+    "domains": [
+      {
+        "domain": "academic",
+        "description": "Academic literature",
+        "sub_domains": [
+          {"sub_domain": "academic.paper", "description": "Search academic papers"}
+        ]
+      }
+    ]
+  }
+}

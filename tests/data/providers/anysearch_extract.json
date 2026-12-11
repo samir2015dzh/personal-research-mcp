@@ -1,0 +1,10 @@
+{
+  "code": 0,
+  "message": "success",
+  "request_id": "7d6f4e91-2a83-4c5b-9f10-6e8a3d27b541",
+  "data": {
+    "url": "https://docs.example.org/guide/asyncio-taskgroup",
+    "title": "asyncio.TaskGroup",
+    "content": "asyncio.TaskGroup\nA task group is an asynchronous context manager holding a group of tasks. Tasks are added with create_task(); all of them are awaited when the context manager exits. If any task fails, the remaining tasks are cancelled.\n...(content truncated)"
+  }
+}

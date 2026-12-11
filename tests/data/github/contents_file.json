@@ -1,0 +1,18 @@
+{
+  "type": "file",
+  "encoding": "base64",
+  "size": 83,
+  "name": "app.py",
+  "path": "src/app.py",
+  "content": "aW1wb3J0IG9zCgoKZGVmIG1haW4oKToKICAgIHByaW50KCdoZWxsbycpCgoKaWYgX19uYW1lX18g\nPT0gJ19fbWFpbl9fJzoKICAgIG1haW4oKQo=\n",
+  "sha": "7c258a9869f33c1e1e1f74fbb32f07c86cb5a75b",
+  "url": "https://api.github.com/repos/octo-org/hello-world/contents/src/app.py?ref=main",
+  "git_url": "https://api.github.com/repos/octo-org/hello-world/git/blobs/7c258a9869f33c1e1e1f74fbb32f07c86cb5a75b",
+  "html_url": "https://github.com/octo-org/hello-world/blob/main/src/app.py",
+  "download_url": "https://raw.githubusercontent.com/octo-org/hello-world/main/src/app.py",
+  "_links": {
+    "git": "https://api.github.com/repos/octo-org/hello-world/git/blobs/7c258a9869f33c1e1e1f74fbb32f07c86cb5a75b",
+    "self": "https://api.github.com/repos/octo-org/hello-world/contents/src/app.py",
+    "html": "https://github.com/octo-org/hello-world/blob/main/src/app.py"
+  }
+}

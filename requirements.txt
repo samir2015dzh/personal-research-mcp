@@ -1,0 +1,11 @@
+# Runtime dependencies (pinned). Transitive deps (starlette, pydantic, anyio,
+# httpx2, sse-starlette, ...) are pulled in by mcp.
+mcp==2.3.0
+uvicorn==0.54.0
+# Used directly by the search provider adapters (M2); already a dependency of mcp.
+httpx2==2.16.0
+# Web Reader (M3): main-content extraction + Markdown (Apache-2.0; pulls lxml,
+# htmldate, courlan, justext, charset-normalizer).
+trafilatura==2.3.1
+# Admin WebUI: Fernet encryption of provider keys stored server-side (Apache-2.0 / BSD).
+cryptography==50.0.2

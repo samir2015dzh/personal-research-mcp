@@ -1,0 +1,50 @@
+{
+  "number": 1347,
+  "state": "open",
+  "locked": false,
+  "title": "Amazing new feature",
+  "draft": false,
+  "user": {
+    "login": "octocat"
+  },
+  "body": "Please pull these awesome changes in!",
+  "labels": [
+    {
+      "name": "bug"
+    }
+  ],
+  "created_at": "2026-11-01T19:01:12Z",
+  "updated_at": "2026-11-02T19:01:12Z",
+  "closed_at": null,
+  "merged_at": null,
+  "merged": false,
+  "mergeable_state": "clean",
+  "requested_reviewers": [
+    {
+      "login": "other_user"
+    }
+  ],
+  "head": {
+    "label": "octocat:new-topic",
+    "ref": "new-topic",
+    "sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e",
+    "repo": {
+      "full_name": "octocat/hello-world"
+    }
+  },
+  "base": {
+    "label": "octo-org:main",
+    "ref": "main",
+    "sha": "9fb037999f264ba9a7fc6274d15fa3ae2ab98312",
+    "repo": {
+      "full_name": "octo-org/hello-world"
+    }
+  },
+  "comments": 10,
+  "review_comments": 0,
+  "commits": 3,
+  "additions": 100,
+  "deletions": 3,
+  "changed_files": 5,
+  "html_url": "https://github.com/octo-org/hello-world/pull/1347"
+}

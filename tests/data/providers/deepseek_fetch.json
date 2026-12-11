@@ -1,0 +1,4 @@
+{
+  "title": "asyncio.TaskGroup | Example Docs",
+  "content": "# asyncio.TaskGroup\n\nA task group is an asynchronous context manager holding a group of tasks. Tasks are added with create_task(); all of them are awaited when the context manager exits. If any task fails, the remaining tasks are cancelled and the exceptions are combined into an ExceptionGroup."
+}

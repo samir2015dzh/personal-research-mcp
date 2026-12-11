@@ -1,0 +1,54 @@
+{
+  "requestId": "b5947044c4b78efa9552a7c89b306d95",
+  "results": [
+    {
+      "title": "asyncio.TaskGroup — Python documentation",
+      "url": "https://docs.python.org/3/library/asyncio-task.html",
+      "publishedDate": "2025-10-07T00:00:00.000Z",
+      "author": null,
+      "id": "https://docs.python.org/3/library/asyncio-task.html",
+      "favicon": "https://docs.python.org/favicon.ico",
+      "highlights": [
+        "TaskGroup is an asynchronous context manager holding a group of tasks.",
+        "If any task in the group fails, the remaining tasks are cancelled."
+      ]
+    },
+    {
+      "title": "Structured concurrency in Python with TaskGroup",
+      "url": "https://example.org/blog/taskgroup",
+      "publishedDate": "2024-03-12T08:30:00.000Z",
+      "author": "Jane Doe",
+      "id": "https://example.org/blog/taskgroup",
+      "highlights": [
+        "asyncio.TaskGroup replaces most gather() patterns since Python 3.11."
+      ]
+    },
+    {
+      "title": "PEP 654 – Exception Groups and except*",
+      "url": "https://peps.python.org/pep-0654/",
+      "id": "https://peps.python.org/pep-0654/",
+      "highlights": []
+    }
+  ],
+  "costDollars": {
+    "total": 0.007,
+    "search": {
+      "neural": 0.007
+    }
+  },
+  "searchTime": 412.5,
+  "notices": [
+    {
+      "code": "RESTRICTIONS_RELAXED",
+      "path": "/startPublishedDate",
+      "message": "Few results matched the date filter; some older results are included."
+    }
+  ],
+  "warnings": [
+    {
+      "code": "IGNORED_FIELD",
+      "path": "/contents/highlights",
+      "message": "example warning"
+    }
+  ]
+}

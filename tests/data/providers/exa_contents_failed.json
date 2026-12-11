@@ -1,0 +1,17 @@
+{
+  "requestId": "0c1f7d2b9e1a4c2db8f1f2a3c4d5e6f7",
+  "results": [],
+  "statuses": [
+    {
+      "id": "https://example.org/missing",
+      "status": "error",
+      "error": {
+        "tag": "CRAWL_NOT_FOUND",
+        "httpStatusCode": 404
+      }
+    }
+  ],
+  "costDollars": {
+    "total": 0
+  }
+}

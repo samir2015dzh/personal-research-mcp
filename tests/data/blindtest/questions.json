@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "created": "2026-11-14",
+  "description": "30-question search blind test (plan-original 3.10): 5 categories x 6. Each question is sent unchanged to all four providers. `judging_hint` tells annotators what a relevant / authoritative result looks like; it is never sent upstream.",
+  "categories": {
+    "general": "日常通用问题",
+    "english_tech": "英文技术问题",
+    "github": "GitHub 相关问题",
+    "chinese_news_policy": "中文新闻和政策",
+    "academic": "学术科研问题"
+  },
+  "questions": [
+    {"id": "G01", "category": "general", "language": "en", "time_sensitive": false, "query": "how long to boil an egg for a jammy yolk", "judging_hint": "Cooking guides giving minutes for soft/jammy eggs; recipe sites, food science articles."},
+    {"id": "G02", "category": "general", "language": "en", "time_sensitive": false, "query": "difference between IPA and pale ale", "judging_hint": "Beer style explanations (brewing sites, BJCP style guide)."},
+    {"id": "G03", "category": "general", "language": "en", "time_sensitive": true, "time_range": "year", "query": "best budget mechanical keyboard 2026", "judging_hint": "2026 reviews or buying guides; older years count as stale."},
+    {"id": "G04", "category": "general", "language": "zh", "time_sensitive": false, "query": "家用净水器 反渗透 和 超滤 区别", "judging_hint": "解释 RO 与超滤原理、优缺点的科普或评测文章。"},
+    {"id": "G05", "category": "general", "language": "en", "time_sensitive": false, "query": "how to remove a stripped screw", "judging_hint": "Step-by-step DIY guides (rubber band, extractor, etc.)."},
+    {"id": "G06", "category": "general", "language": "zh", "time_sensitive": false, "query": "高铁 二等座 可以带多少行李", "judging_hint": "12306 / 国铁集团官方规定或转述（20kg、尺寸限制）；官方来源权威性最高。"},
+
+    {"id": "E01", "category": "english_tech", "language": "en", "time_sensitive": false, "query": "python asyncio TaskGroup vs gather exception handling", "judging_hint": "docs.python.org asyncio docs, PEP 654, quality blog/StackOverflow comparisons."},
+    {"id": "E02", "category": "english_tech", "language": "en", "time_sensitive": false, "query": "postgresql vacuum full vs vacuum analyze when to use", "judging_hint": "postgresql.org docs, DBA blogs explaining locking and bloat."},
+    {"id": "E03", "category": "english_tech", "language": "en", "time_sensitive": false, "query": "docker compose healthcheck depends_on condition service_healthy", "judging_hint": "docs.docker.com compose reference, worked examples."},
+    {"id": "E04", "category": "english_tech", "language": "en", "time_sensitive": false, "query": "rust borrow checker error E0502 cannot borrow as mutable", "judging_hint": "doc.rust-lang.org error index, Rust book, forum answers."},
+    {"id": "E05", "category": "english_tech", "language": "en", "time_sensitive": false, "query": "sqlite WAL mode concurrent readers and writers", "judging_hint": "sqlite.org/wal.html and explanations of reader/writer concurrency."},
+    {"id": "E06", "category": "english_tech", "language": "en", "time_sensitive": true, "time_range": "year", "query": "Model Context Protocol streamable HTTP transport authorization", "judging_hint": "modelcontextprotocol.io specification pages, SDK docs; recent spec revisions preferred."},
+
+    {"id": "H01", "category": "github", "language": "en", "time_sensitive": false, "query": "github actions cache node_modules setup-node", "judging_hint": "docs.github.com, actions/setup-node and actions/cache READMEs."},
+    {"id": "H02", "category": "github", "language": "en", "time_sensitive": false, "query": "fine-grained personal access token permissions read repository contents", "judging_hint": "docs.github.com fine-grained PAT pages and permission tables."},
+    {"id": "H03", "category": "github", "language": "en", "time_sensitive": false, "query": "trafilatura github extract main text from html python", "judging_hint": "github.com/adbar/trafilatura repo, its docs site, PyPI page."},
+    {"id": "H04", "category": "github", "language": "en", "time_sensitive": false, "query": "github rest api rate limit secondary rate limit best practices", "judging_hint": "docs.github.com REST rate limit and best-practices pages."},
+    {"id": "H05", "category": "github", "language": "zh", "time_sensitive": false, "query": "github 仓库 wiki 如何 git clone", "judging_hint": "说明 {repo}.wiki.git 克隆方式的 GitHub 文档或教程。"},
+    {"id": "H06", "category": "github", "language": "en", "time_sensitive": true, "time_range": "year", "query": "modelcontextprotocol python-sdk releases MCPServer FastMCP rename", "judging_hint": "github.com/modelcontextprotocol/python-sdk releases / changelog / migration notes."},
+
+    {"id": "C01", "category": "chinese_news_policy", "language": "zh", "time_sensitive": true, "time_range": "year", "query": "个人所得税 专项附加扣除 最新标准", "judging_hint": "国家税务总局、中国政府网等官方政策原文或权威解读；须为现行标准。"},
+    {"id": "C02", "category": "chinese_news_policy", "language": "zh", "time_sensitive": true, "time_range": "month", "query": "国务院常务会议 最新 部署", "judging_hint": "中国政府网、新华社等官方报道；须为近一个月。"},
+    {"id": "C03", "category": "chinese_news_policy", "language": "zh", "time_sensitive": true, "time_range": "year", "query": "数据出境安全评估办法 申报 条件", "judging_hint": "国家网信办官方文件及权威法律解读。"},
+    {"id": "C04", "category": "chinese_news_policy", "language": "zh", "time_sensitive": true, "time_range": "year", "query": "新能源汽车 购置税 减免 政策 延续", "judging_hint": "财政部、税务总局、工信部公告或权威报道；须反映现行政策。"},
+    {"id": "C05", "category": "chinese_news_policy", "language": "zh", "time_sensitive": true, "time_range": "month", "query": "央行 降准 最新消息", "judging_hint": "中国人民银行官网、主流财经媒体；须为近期。"},
+    {"id": "C06", "category": "chinese_news_policy", "language": "zh", "time_sensitive": false, "query": "生成式人工智能服务管理暂行办法 备案 要求", "judging_hint": "网信办等官方原文、律所/权威媒体解读。"},
+
+    {"id": "A01", "category": "academic", "language": "en", "time_sensitive": false, "query": "attention is all you need transformer original paper", "judging_hint": "arXiv 1706.03762, NeurIPS proceedings, Semantic Scholar; blogs are lower authority."},
+    {"id": "A02", "category": "academic", "language": "en", "time_sensitive": false, "query": "retrieval augmented generation survey", "judging_hint": "Survey papers on arXiv / ACL Anthology / journals."},
+    {"id": "A03", "category": "academic", "language": "en", "time_sensitive": false, "query": "GLP-1 receptor agonists cardiovascular outcomes randomized trial", "judging_hint": "NEJM/Lancet/JAMA trials, PubMed, meta-analyses; health news is lower authority."},
+    {"id": "A04", "category": "academic", "language": "en", "time_sensitive": false, "query": "CRISPR base editing off-target effects review", "judging_hint": "Nature/Science/Cell family reviews, PubMed Central."},
+    {"id": "A05", "category": "academic", "language": "zh", "time_sensitive": false, "query": "大语言模型 幻觉 检测 方法 综述", "judging_hint": "中英文综述论文（arXiv、知网、期刊）；营销文章低权威。"},
+    {"id": "A06", "category": "academic", "language": "en", "time_sensitive": true, "time_range": "year", "query": "LLM agent tool use benchmark 2026", "judging_hint": "2026 papers (arXiv, conference proceedings) proposing or evaluating tool-use benchmarks."}
+  ]
+}

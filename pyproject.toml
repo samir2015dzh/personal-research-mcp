@@ -1,0 +1,24 @@
+[project]
+name = "personal-research-mcp"
+version = "0.10.3"
+description = "Shared search / web-reading / GitHub-reading MCP server for multiple AI clients (no server-side LLM)."
+requires-python = ">=3.12"
+dependencies = [
+    "mcp==2.3.0",
+    "uvicorn==0.54.0",
+    "httpx2==2.16.0",
+    "trafilatura==2.3.1",
+    "cryptography==50.0.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

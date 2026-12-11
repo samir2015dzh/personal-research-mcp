@@ -1,0 +1,44 @@
+{
+  "id": 1296269,
+  "node_id": "MDEwOlJlcG9zaXRvcnkxMjk2MjY5",
+  "name": "hello-world",
+  "full_name": "octo-org/hello-world",
+  "owner": {
+    "login": "octo-org",
+    "id": 1,
+    "type": "Organization"
+  },
+  "private": false,
+  "visibility": "public",
+  "html_url": "https://github.com/octo-org/hello-world",
+  "description": "This your first repo!",
+  "fork": false,
+  "homepage": "https://github.com",
+  "language": "Python",
+  "forks_count": 9,
+  "stargazers_count": 80,
+  "watchers_count": 80,
+  "size": 108,
+  "default_branch": "main",
+  "open_issues_count": 2,
+  "topics": [
+    "octocat",
+    "api"
+  ],
+  "has_issues": true,
+  "has_projects": true,
+  "has_wiki": true,
+  "has_pages": false,
+  "has_discussions": false,
+  "archived": false,
+  "disabled": false,
+  "pushed_at": "2026-11-10T08:00:00Z",
+  "created_at": "2024-01-26T19:01:12Z",
+  "updated_at": "2026-11-10T08:00:00Z",
+  "license": {
+    "key": "mit",
+    "name": "MIT License",
+    "spdx_id": "MIT",
+    "url": "https://api.github.com/licenses/mit"
+  }
+}

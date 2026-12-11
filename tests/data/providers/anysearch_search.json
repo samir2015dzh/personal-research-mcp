@@ -1,0 +1,13 @@
+{
+  "code": 0,
+  "message": "success",
+  "request_id": "as-req-0001",
+  "data": {
+    "results": [
+      {"title": "Python asyncio TaskGroup tutorial", "url": "https://superfastpython.com/asyncio-taskgroup/", "snippet": "Python asyncio TaskGroup tutorial with examples."},
+      {"title": "asyncio TaskGroup — Python docs", "url": "http://www.docs.python.org/3/library/asyncio-task.html", "snippet": "Python asyncio TaskGroup reference.", "content": "# Coroutines and Tasks\n..."},
+      {"title": "Structured concurrency with asyncio TaskGroup", "url": "https://arxiv.org/abs/2401.00001", "snippet": "Python asyncio TaskGroup and structured concurrency."}
+    ],
+    "metadata": {"total_results": 3, "search_time_ms": 420}
+  }
+}

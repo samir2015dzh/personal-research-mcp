@@ -1,0 +1,7 @@
+{
+  "results": [
+    {"rerank_score": 2.4, "title": "asyncio TaskGroup — Python 3 documentation", "url": "https://docs.python.org/3/library/asyncio-task.html", "snippet": "Python asyncio TaskGroup holds a group of tasks and awaits them.", "summary": "TaskGroup is an asynchronous context manager ...", "content": "", "site_name": "Python documentation", "site_icon": null, "date": "2026-10-01T00:00:00Z", "authority": 4},
+    {"rerank_score": 1.7, "title": "Python asyncio TaskGroup examples", "url": "https://example.dev/asyncio-taskgroup", "snippet": "Examples of Python asyncio TaskGroup usage.", "summary": "", "content": "", "site_name": null, "site_icon": null, "date": null, "authority": -1},
+    {"rerank_score": 1.2, "title": "What's new in Python 3.11 asyncio", "url": "https://docs.python.org/3/whatsnew/3.11.html", "snippet": "Python 3.11 added asyncio TaskGroup.", "summary": "", "content": "", "site_name": "Python documentation", "site_icon": null, "date": "2022-10-24T00:00:00Z", "authority": 4}
+  ]
+}

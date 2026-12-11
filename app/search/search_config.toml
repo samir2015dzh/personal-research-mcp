@@ -1,0 +1,252 @@
+# Search layer configuration (M2). Routing, fallback triggers, provider limits
+# and prices live here so they can change without code changes.
+# Override the whole file with SEARCH_CONFIG_PATH=/path/to/search.toml.
+# API keys and base URLs never go here: they come from .env
+# (TAVILY_API_KEY / TAVILY_BASE_URL, ANYSEARCH_*, BOCHA_*, DEEPSEEK_*).
+
+[search]
+default_max_results = 10
+max_results_cap = 20           # hard cap per tool call
+timeout_seconds = 15           # per upstream request (SEARCH_TIMEOUT overrides)
+retries = 1                    # extra attempt on 429/502/503/504 only
+cache_ttl_seconds = 600        # plan-original 9.7: ordinary searches cached 10 min
+cache_max_entries = 20000      # oldest entries pruned beyond this
+cache_max_mb = 2048            # and beyond this much stored JSON (search + read_url pages share the table)
+rate_limit_max_wait_seconds = 5  # wait at most this long for a QPS slot, else fall back
+
+# Hard-failure cascade (owner ruling 2026-11-14: DeepSeek demoted to last resort).
+# When a route's primary AND fallback both hard-fail (error / no key / budget,
+# quota or rate limit -- the call did not succeed), the providers in `order`
+# not yet tried are attempted one by one; only if every one of them hard-fails
+# too is `last_resort` called. Quality triggers (thin / irrelevant / duplicated
+# / stale results) stop at the route's own fallback and never reach this.
+# `last_resort` may not be any route's primary or fallback. An explicit
+# preferred_provider (e.g. deepseek) is still honoured -- that is a choice, not routing.
+[search.cascade]
+enabled = true
+order = ["tavily", "anysearch", "bocha"]
+last_resort = "deepseek"
+
+[search.multi]
+max_queries = 5                # search_multi: queries per call
+concurrency = 5                # search_multi: queries in flight at once (owner 2026-11-19: all 5; was 2)
+
+# Initial routing table (plan-original 3.3). One provider by default; the
+# fallback is only called when a trigger in [fallback] fires (plan-original 3.4).
+# Revisit after the 30-question blind test has real numbers.
+[routes.general]
+primary = "tavily"
+fallback = "anysearch"
+
+[routes.english]
+primary = "tavily"
+fallback = "anysearch"
+language = "en"
+
+[routes.tech_docs]
+primary = "tavily"
+fallback = "anysearch"
+
+[routes.simple]
+# Was deepseek -> tavily; owner ruling 2026-11-14 moved DeepSeek to last resort.
+primary = "tavily"
+fallback = "anysearch"
+
+[routes.chinese]
+primary = "bocha"
+fallback = "anysearch"
+language = "zh"
+
+[routes.academic]
+primary = "anysearch"
+fallback = "tavily"
+# AnySearch capability tag. Used only after the live /v1/sub-domains catalog
+# confirms it (M0: `academic.paper` is the only academic tag the docs confirm).
+vertical = "academic.paper"
+require_authoritative_source = true
+
+[routes.medical]
+primary = "anysearch"
+fallback = "tavily"
+# No health/medical tag is confirmed by the docs yet. After running
+#   python -m app.cli providers anysearch-catalog health
+# on the server, put the confirmed tag here (e.g. vertical = "health.xxx").
+vertical = ""
+require_authoritative_source = true
+
+# ---------------------------------------------------------------------------
+# Web Reader (M3, read_url). Provider extract calls use the provider sections
+# below for keys, budgets and prices (budgets are account-wide, shared with search).
+# ---------------------------------------------------------------------------
+[reader]
+# Extraction order (adapted plan §6). "local" = our own fetch + trafilatura.
+# Every read first does a free local probe (HTTP status, final URL, content
+# type); PDFs / images / video are identified there and never sent on.
+# Re-order once real success rates are measured.
+chain = ["tavily", "deepseek", "anysearch", "local"]
+default_max_content_length = 20000   # characters returned when the caller gives none
+max_content_length_cap = 100000
+fetch_timeout_seconds = 15           # local fetch: per socket operation, per hop
+fetch_connect_timeout_seconds = 5    # local fetch: connecting only (an unreachable host fails fast)
+fetch_total_timeout_seconds = 30     # local fetch: wall clock for all hops + body; 0 = no total limit
+provider_timeout_seconds = 35        # extract APIs (AnySearch processes up to 30 s)
+max_download_bytes = 5000000         # local body cap (decoded bytes)
+max_redirects = 5
+cache_ttl_seconds = 3600             # whole-page cache for read_url
+failure_cache_ttl_seconds = 300      # a read that failed in every provider tier is remembered this long; 0 = off
+min_content_chars = 80               # shorter extractions count as failed, next tier is tried
+user_agent = "Mozilla/5.0 (compatible; PersonalResearchMCP/0.3; +reader)"
+[reader.extract_qps]
+deepseek = 20                        # Fetch: 25 QPS account-wide, separate from Search
+# AnySearch extract shares the search limiter (10 QPS per account); Tavily has budgets only.
+
+# ---------------------------------------------------------------------------
+# Research Engine (M5: research_start / research_status / research_result /
+# research_cancel). Deterministic only -- no model runs on the server.
+# ---------------------------------------------------------------------------
+[research]
+max_running_jobs = 2                 # jobs running at once; the rest queue (work order round 5)
+job_concurrency = 4                  # queries / reads in flight inside one job (owner 2026-11-19; was 2).
+                                     # A fan-out query (topic mode, or `providers` listed) counts once:
+                                     # its providers are all asked at the same time.
+# Per-job hard caps. The first one reached stops the job (delivered as partial,
+# stop_reason "budget"). Clients may lower or raise them up to the cap_* values.
+default_max_calls = 40               # upstream provider calls actually sent (cache hits are free)
+default_max_reads = 20               # pages read (read_url pipeline: SSRF checks + extraction chain)
+default_max_credits = 60             # Tavily credits, search + Extract (basic 1 / advanced 2)
+cap_max_calls = 120
+cap_max_reads = 60
+cap_max_credits = 200
+max_seconds = 900                    # wall clock per job; no new call starts after it
+max_queries = 12                     # explicit queries per job
+default_read_top = 3                 # top results read per query (queries mode)
+max_read_top = 10
+default_max_chars_per_source = 20000 # content kept per page read
+max_package_chars = 600000           # all read content of one job (~0.6 M characters); beyond it the job stops
+page_chars = 100000                  # research_result: content characters per page (follow next_cursor)
+# Topic mode: each searched once. DeepSeek excluded (owner ruling 2026-11-17, round 9):
+# it is a last resort only -- [search.cascade] last_resort and the [reader] chain.
+topic_providers = ["tavily", "anysearch", "bocha"]
+read_order = "by_query"              # by_query | round_robin
+# Not crowding out the ordinary tools: jobs may use each provider budget window
+# only up to (1 - reserve) of its limit, and take a QPS slot only when no
+# ordinary call is waiting (giving up after background_max_wait_seconds).
+provider_budget_reserve_ratio = 0.2
+background_max_wait_seconds = 60
+retention_days = 7                   # finished jobs (and their evidence) are deleted after this
+
+[fallback]
+# Second provider is called only if one of these fires (or the first fails).
+min_results = 3                # fewer unique results than min(min_results, max_results)
+relevance_token_ratio = 0.3    # a result is "relevant" if >= 30% of query terms appear in title+snippet
+min_relevant_ratio = 0.4       # low relevance if fewer than 40% of results are relevant
+max_duplicate_ratio = 0.4      # too many duplicates (same normalised URL)
+max_stale_ratio = 0.5          # with time_range: share of dated results older than the range
+# Suffixes treated as authoritative sources (gov / edu / standards / primary refs).
+authoritative_domains = [
+  "gov", "edu", "gov.cn", "edu.cn", "ac.cn", "ac.uk", "int", "mil",
+  "who.int", "nih.gov", "ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "cdc.gov",
+  "nature.com", "science.org", "sciencedirect.com", "springer.com", "wiley.com",
+  "thelancet.com", "nejm.org", "bmj.com", "cell.com", "plos.org",
+  "arxiv.org", "acm.org", "ieee.org", "semanticscholar.org", "cnki.net",
+  "wikipedia.org", "w3.org", "ietf.org", "iso.org",
+  "python.org", "docs.github.com", "developer.mozilla.org",
+]
+
+# ---------------------------------------------------------------------------
+# Providers. `max_qps` is an in-process limiter; `budgets` are counted from the
+# usage tables (survive restarts) and checked before every upstream call.
+# metric = "requests" (upstream calls attempted) | "units" (billed units)
+# window = "rolling" (needs seconds) | "hour" | "day" | "month"
+# utc_offset_hours shifts day/month boundaries (0 = UTC).
+# Internal limits sit ~5% under the real ones to leave headroom.
+# ---------------------------------------------------------------------------
+
+[providers.tavily]
+base_url = "https://api.tavily.com"   # TAVILY_BASE_URL overrides (e.g. to use a gateway)
+# Default budgets sized for a rate-limited gateway plan (2026-11-14); adjust to yours:
+#   180 req / rolling 5 min, 300 req / hour, 700 credits / day, 5,000 credits / UTC month.
+[providers.tavily.billing]
+unit = "credit"                # basic = 1 credit, advanced = 2 credits (M0)
+# price_per_unit unset: the gateway's price per credit is unknown, so credits
+# are counted but not converted to money. Official PAYG would be 0.008 USD.
+currency = "USD"
+[[providers.tavily.budgets]]
+metric = "requests"
+window = "rolling"
+seconds = 300
+limit = 170
+[[providers.tavily.budgets]]
+metric = "requests"
+window = "hour"
+limit = 285
+[[providers.tavily.budgets]]
+metric = "units"
+window = "day"
+limit = 665
+utc_offset_hours = 0           # gateway says "current natural day"; time zone unconfirmed
+[[providers.tavily.budgets]]
+metric = "units"
+window = "month"
+limit = 4750
+utc_offset_hours = 0
+
+[providers.anysearch]
+base_url = "https://api.anysearch.com"
+max_qps = 9                    # Free plan: <= 10 QPS
+[providers.anysearch.billing]
+unit = "request"               # billed when successful and non-empty; provider cache hits billed too
+price_per_unit = 0.0           # Free plan (Pro would be 0.003 USD)
+currency = "USD"
+[[providers.anysearch.budgets]]
+metric = "units"
+window = "day"
+limit = 950                    # Free plan: 1,000 / day, reset 00:00 UTC
+utc_offset_hours = 0
+
+[providers.bocha]
+base_url = "https://api.bocha.cn"
+max_qps = 4                    # owner's tier (cumulative top-up ¥50 -> ¥10 tier): 5 QPS
+[providers.bocha.billing]
+unit = "request"
+price_per_unit = 0.036         # Web Search pay-as-you-go
+currency = "CNY"
+[[providers.bocha.budgets]]
+metric = "requests"
+window = "rolling"
+seconds = 60
+limit = 190                    # ¥10 tier: 200 QPM
+[[providers.bocha.budgets]]
+metric = "requests"
+window = "day"
+limit = 9500                   # ¥10 tier: 10,000 QPD
+utc_offset_hours = 8
+
+[providers.deepseek]
+base_url = "https://api.deepseek.com"
+max_qps = 90                   # Search: 100 QPS, account-wide
+[providers.deepseek.billing]
+unit = "request"               # billed only on HTTP 200 with non-empty results
+price_per_unit = 0.005         # ¥5 / 1,000 successful requests
+currency = "CNY"
+
+# Exa (round 8): on-demand supplementary provider. It is in no route, not in
+# the cascade, not in [research] topic_providers and not in [reader] chain:
+# it runs only when a client names it (preferred_provider, a research query's
+# `providers`, preferred_extractor). Its key is entered only in the admin WebUI
+# (EXA_API_KEY in the environment is ignored); without a key every call is
+# refused with NOT_CONFIGURED. Facts: Exa docs / OpenAPI 2.0.0, 2026-11-16.
+[providers.exa]
+base_url = "https://api.exa.ai"
+search_type = "auto"           # auto ($7 / 1k requests) | lite ($4 / 1k); no deep types (model synthesis on Exa's side)
+max_qps = 9                    # Free / pay-as-you-go plan: 10 QPS
+# Soft cap on Exa calls (search + contents) per UTC calendar month; at the cap
+# calls are refused with BUDGET_EXHAUSTED. 0 = off. EXA_MONTHLY_CALL_CAP overrides.
+# Free tier: $10 / month (reset on the 1st) = ~1,400 auto or 2,500 lite searches.
+monthly_call_cap = 2000
+[providers.exa.billing]
+unit = "request"               # 1 per successful search (<= 10 results) or contents call
+# Cost booked per call = Exa's own costDollars.total from the response; when a
+# response lacks it, the table price (search auto 0.007 / lite 0.004, contents
+# 0.001 USD). Not counted as Tavily credits (research max_credits unaffected).
+currency = "USD"

@@ -1,0 +1,15 @@
+{
+  "query": "python asyncio taskgroup",
+  "answer": null,
+  "images": [],
+  "results": [
+    {"title": "asyncio TaskGroup — Python 3 documentation", "url": "https://docs.python.org/3/library/asyncio-task.html#task-groups", "content": "Python asyncio TaskGroup: an asynchronous context manager holding a group of tasks.", "score": 0.91, "raw_content": null, "published_date": "Tue, 11 Mar 2025 17:00:00 GMT", "favicon": "https://docs.python.org/favicon.ico"},
+    {"title": "Using asyncio TaskGroup in Python 3.11", "url": "https://realpython.com/python311-exception-groups/?utm_source=x", "content": "Python asyncio TaskGroup and exception groups explained with examples.", "score": 0.83, "raw_content": null, "published_date": null},
+    {"title": "PEP 654 – Exception Groups and except*", "url": "https://peps.python.org/pep-0654/", "content": "Exception groups underpin asyncio TaskGroup in Python.", "score": 0.77, "raw_content": null, "published_date": "2021-02-22T00:00:00Z"},
+    {"title": "asyncio TaskGroup vs gather — Stack Overflow", "url": "https://stackoverflow.com/questions/76088810", "content": "Python asyncio TaskGroup compared with asyncio.gather.", "score": 0.7, "raw_content": null, "published_date": null},
+    {"title": "TaskGroup source — cpython", "url": "https://github.com/python/cpython/blob/main/Lib/asyncio/taskgroups.py", "content": "Python asyncio taskgroups.py implementation of TaskGroup.", "score": 0.65, "raw_content": null, "published_date": null}
+  ],
+  "response_time": "1.21",
+  "usage": {"credits": 1},
+  "request_id": "tv-req-0001"
+}

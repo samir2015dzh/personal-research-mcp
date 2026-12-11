@@ -1,0 +1,21 @@
+{
+  "code": 200,
+  "log_id": "bc-log-0001",
+  "msg": null,
+  "data": {
+    "_type": "SearchResponse",
+    "queryContext": {"originalQuery": "个人所得税 专项附加扣除"},
+    "webPages": {
+      "webSearchUrl": "",
+      "totalEstimatedMatches": 1000,
+      "value": [
+        {"id": null, "name": "个人所得税专项附加扣除暂行办法_国家税务总局", "url": "https://www.chinatax.gov.cn/chinatax/n810341/n810755/c3978994/content.html", "displayUrl": "https://www.chinatax.gov.cn/...", "snippet": "个人所得税专项附加扣除包括子女教育、继续教育等。", "summary": "国务院关于印发个人所得税专项附加扣除暂行办法的通知……", "siteName": "国家税务总局", "siteIcon": "https://th.bochaai.com/favicon?domain_url=chinatax.gov.cn", "datePublished": "2025-02-23T08:18:30+08:00", "dateLastCrawled": "2025-02-23T08:18:30Z", "cachedPageUrl": null, "language": null, "isFamilyFriendly": null, "isNavigational": null},
+        {"id": null, "name": "2026年个人所得税专项附加扣除标准", "url": "https://www.gov.cn/zhengce/content/example.htm", "displayUrl": "https://www.gov.cn/...", "snippet": "专项附加扣除标准调整说明，个人所得税年度汇算。", "summary": "……", "siteName": "中国政府网", "siteIcon": null, "datePublished": "2026-03-01T10:00:00+08:00", "dateLastCrawled": "2026-03-01T10:00:00Z", "cachedPageUrl": null, "language": null, "isFamilyFriendly": null, "isNavigational": null},
+        {"id": null, "name": "个税专项附加扣除怎么填？", "url": "https://zhuanlan.zhihu.com/p/123456", "displayUrl": "https://zhuanlan.zhihu.com/p/123456", "snippet": "个人所得税 App 填报专项附加扣除的步骤。", "summary": "……", "siteName": "知乎专栏", "siteIcon": null, "datePublished": null, "dateLastCrawled": "2026-01-01T00:00:00Z", "cachedPageUrl": null, "language": null, "isFamilyFriendly": null, "isNavigational": null}
+      ],
+      "someResultsRemoved": true
+    },
+    "images": null,
+    "videos": null
+  }
+}

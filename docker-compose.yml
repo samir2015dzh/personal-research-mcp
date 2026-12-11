@@ -1,0 +1,43 @@
+services:
+  personal-research-mcp:
+    build: .
+    image: personal-research-mcp:local
+    container_name: personal-research-mcp
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8000"
+      ADMIN_PORT: "8001"
+      DATA_DIR: /srv/data
+      LOG_DIR: /srv/logs
+    ports:
+      # MCP endpoint: host loopback (local checks) + the host's LAN address, which
+      # your reverse proxy publishes (e.g. as mcp.example.com). LAN_BIND_IP comes
+      # from .env; compose refuses to start without it.
+      - "127.0.0.1:8000:8000"
+      - "${LAN_BIND_IP:?set LAN_BIND_IP in .env (the host's LAN address, e.g. 192.0.2.10)}:8000:8000"
+      # Admin WebUI (provider key entry), a separate listener that only runs
+      # when ADMIN_PASSWORD_HASH and MCP_SECRETS_KEY are set. Its public route
+      # goes through the reverse proxy with an SSO proxy in front -- never the MCP entry.
+      - "127.0.0.1:8001:8001"
+      - "${LAN_BIND_IP:?set LAN_BIND_IP in .env (the host's LAN address, e.g. 192.0.2.10)}:8001:8001"
+    volumes:
+      - ./data:/srv/data
+      - ./logs:/srv/logs
+    mem_limit: 2g
+    # Round 12: the app runs as the unprivileged `prm` user and
+    # needs no Linux capability -- not even for the wiki exception's `git clone`
+    # subprocess -- so drop them all, and forbid privilege gain through setuid/setgid
+    # binaries or file capabilities for every process in the container.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Container stdout/stderr (round 6): Docker's json-file log capped at 5 x 10 MB.
+    # The app's own logs/server.log rotates separately (LOG_MAX_MB x LOG_BACKUP_COUNT).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

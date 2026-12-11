@@ -1,0 +1,14 @@
+{
+  "results": [
+    {
+      "url": "https://docs.example.org/guide/asyncio-taskgroup",
+      "raw_content": "# asyncio.TaskGroup\n\nA task group is an asynchronous context manager holding a group of tasks. Tasks are added with `create_task()`; all of them are awaited when the context manager exits.\n\nIf any task fails with an exception other than `CancelledError`, the remaining tasks in the group are cancelled and the exceptions are combined into an `ExceptionGroup`.\n\n## Example\n\n```python\nasync with asyncio.TaskGroup() as tg:\n    t1 = tg.create_task(fetch(1))\n    t2 = tg.create_task(fetch(2))\n```",
+      "images": [],
+      "favicon": "https://docs.example.org/favicon.ico",
+      "published_date": "Thu, 18 Sep 2025 15:19:00 GMT"
+    }
+  ],
+  "failed_results": [],
+  "response_time": 1.24,
+  "request_id": "123e4567-e89b-12d3-a456-426614174111"
+}
