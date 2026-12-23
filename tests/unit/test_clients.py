@@ -47,16 +47,16 @@ def test_revoke(registry):
 
 
 def test_duplicate_and_invalid_ids(registry):
-    registry.create("dsh", owner_name="tester", device_label="pytest")
+    registry.create("desk", owner_name="tester", device_label="pytest")
     with pytest.raises(ClientError):
-        registry.create("dsh", owner_name="tester", device_label="pytest")
+        registry.create("desk", owner_name="tester", device_label="pytest")
     for bad in ("", "UPPER", "has space", "x" * 65, "-leading"):
         with pytest.raises(ClientError):
             registry.create(bad, owner_name="tester", device_label="pytest")
 
 
 def test_last_seen_updated(registry):
-    token = registry.create("dsh", owner_name="tester", device_label="pytest")
+    token = registry.create("desk", owner_name="tester", device_label="pytest")
     assert registry.list()[0].last_seen is None
     registry.authenticate(token)
     assert registry.list()[0].last_seen is not None
@@ -64,7 +64,7 @@ def test_last_seen_updated(registry):
 
 def test_last_seen_throttled(db, settings):
     reg = ClientRegistry(db, settings.token_secret, last_seen_interval_seconds=3600)
-    token = reg.create("dsh", owner_name="tester", device_label="pytest")
+    token = reg.create("desk", owner_name="tester", device_label="pytest")
     reg.authenticate(token)
     first = reg.list()[0].last_seen
     with db.connection() as conn:
@@ -74,7 +74,7 @@ def test_last_seen_throttled(db, settings):
 
 
 def test_secret_rotation_invalidates_tokens(db, registry):
-    token = registry.create("dsh", owner_name="tester", device_label="pytest")
+    token = registry.create("desk", owner_name="tester", device_label="pytest")
     other = ClientRegistry(db, "y" * 64)
     assert other.authenticate(token) is None
 
@@ -89,11 +89,11 @@ def test_owner_and_device_required(registry):
 
 
 def test_list_by_owner_and_revoke_owner(registry):
-    t1 = registry.create("dsh", owner_name="测试员", device_label="DSH")
+    t1 = registry.create("desk", owner_name="测试员", device_label="Desktop")
     t2 = registry.create("cc", owner_name="测试员", device_label="Claude Code")
     t3 = registry.create("bob", owner_name="Bob", device_label="codex")
-    assert [c.client_id for c in registry.list(owner_name="测试员")] == ["cc", "dsh"]
-    assert registry.revoke_owner("测试员") == ["cc", "dsh"]
+    assert [c.client_id for c in registry.list(owner_name="测试员")] == ["cc", "desk"]
+    assert registry.revoke_owner("测试员") == ["cc", "desk"]
     assert registry.authenticate(t1) is None and registry.authenticate(t2) is None
     assert registry.authenticate(t3) is not None
     assert registry.revoke_owner("测试员") == []  # already revoked: no-op
@@ -102,18 +102,18 @@ def test_list_by_owner_and_revoke_owner(registry):
 
 
 def test_update_quotas_and_labels(registry):
-    registry.create("dsh", owner_name="测试员", device_label="DSH", daily_quota=10)
-    c = registry.update("dsh", monthly_quota=300, device_label="test device")
+    registry.create("desk", owner_name="测试员", device_label="Desktop", daily_quota=10)
+    c = registry.update("desk", monthly_quota=300, device_label="test device")
     assert (c.daily_quota, c.monthly_quota, c.device_label) == (10, 300, "test device")
-    c = registry.update("dsh", daily_quota=None)
+    c = registry.update("desk", daily_quota=None)
     assert c.daily_quota is None
     for bad in (-1, 1.5, True):
         with pytest.raises(ClientError):
-            registry.update("dsh", daily_quota=bad)
+            registry.update("desk", daily_quota=bad)
     with pytest.raises(ClientError):
         registry.update("ghost", daily_quota=1)
     with pytest.raises(ClientError):
-        registry.update("dsh")
+        registry.update("desk")
 
 
 def test_concurrent_create_same_id_has_one_success_and_one_client_error(registry, monkeypatch):

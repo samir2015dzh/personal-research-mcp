@@ -71,7 +71,7 @@ def hermetic_env(monkeypatch):
     for name in ("SEARCH_CONFIG_PATH", "SEARCH_TIMEOUT", "QUOTA_UTC_OFFSET_HOURS", "MCP_PUBLIC_URL"):
         monkeypatch.delenv(name, raising=False)
     for name in ("GITHUB_TOKEN", "GITHUB_API_URL", "GITHUB_GIT_URL", "GITHUB_API_VERSION", "GITHUB_TIMEOUT",
-                 "GITHUB_MAX_FILE_MB", "GITHUB_WIKI_CACHE_DIR", "GITHUB_WIKI_MAX_REPO_MB",
+                 "GITHUB_MAX_FILE_MB", "GITHUB_TOTAL_TIMEOUT", "GITHUB_REPO_PUBLIC_TTL", "GITHUB_WIKI_CACHE_DIR", "GITHUB_WIKI_MAX_REPO_MB",
                  "GITHUB_WIKI_MAX_CACHE_MB", "GITHUB_WIKI_TTL_HOURS", "GITHUB_WIKI_CLONE_TIMEOUT"):
         monkeypatch.delenv(name, raising=False)
 

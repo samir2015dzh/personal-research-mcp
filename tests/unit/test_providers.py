@@ -4,8 +4,10 @@ against fake responses shaped per the M0-verified official docs."""
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime
 
+import anyio
 import httpx2
 import pytest
 
@@ -387,3 +389,36 @@ async def test_extract_refused_without_key(up):
         await BochaProvider(_settings("bocha"), transport=up.transport).extract("https://a.example.org/")
     assert e.value.code == ErrorCode.NOT_SUPPORTED
     assert up.requests == []
+
+
+# ---- 0.11.0: a wall-clock limit per request attempt ------------------------------------
+
+class _Stalling(httpx2.AsyncBaseTransport):
+    """Accepts the request and never completes the response (a mock transport
+    is not bound by httpx's per-operation timeouts -- like a body that drips)."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests += 1
+        await anyio.sleep(30)
+        return httpx2.Response(200, json={})
+
+
+async def test_a_provider_request_has_a_wall_clock_limit():
+    from app.providers import base
+    from app.providers.tavily import TavilyProvider
+
+    assert base.TOTAL_TIMEOUT_FACTOR == 2.0
+    transport = _Stalling()
+    provider = TavilyProvider(
+        base.ProviderSettings("tavily", api_key="tvly-test-key", base_url="https://api.tavily.com",
+                              timeout_seconds=0.05, retries=0),
+        transport=transport,
+    )
+    started = time.monotonic()
+    with pytest.raises(base.ProviderError) as e:
+        await provider.search(base.SearchRequest("python"))
+    assert e.value.code == base.ErrorCode.TIMEOUT and "0.1s" in e.value.message
+    assert time.monotonic() - started < 5 and transport.requests == 1

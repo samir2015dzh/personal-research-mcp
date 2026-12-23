@@ -15,6 +15,7 @@ import httpx2
 import pytest
 from mcp.client import Client
 
+from app.config import ConfigError
 from app.github.client import CallContext
 from app.github.config import GitHubSettings, WikiSettings, load_github_settings
 from app.github.service import normalize_repo_rule, repo_allowed
@@ -158,6 +159,47 @@ async def test_repo_meta_is_cached(reader, gh):
     assert gh.paths() == [REPO]
 
 
+async def test_repo_meta_cache_is_bounded(reader, gh, monkeypatch):
+    """The cache used to be a plain dict that only ever grew (one whole
+    repository object per name a client cared to ask about)."""
+    from app.github import service
+
+    monkeypatch.setattr(service, "REPO_META_CACHE_ITEMS", 3)
+    reader._meta = service._LRU(3)
+    for i in range(10):
+        gh.on(f"/repos/octo-org/r{i}", {**fx("repo.json"), "name": f"r{i}", "full_name": f"octo-org/r{i}"})
+        await reader.get_repo(ctx(), "octo-org", f"r{i}")
+    assert list(reader._meta.items) == [("octo-org", f"r{i}") for i in (7, 8, 9)]
+
+
+async def test_public_verdict_is_rechecked_sooner_than_other_metadata(reader, gh):
+    """A repository made private must stop being readable by a token without a
+    grant within repo_public_ttl_seconds, not the 10 minutes metadata is cached."""
+    now = [1000.0]
+    reader.monotonic = lambda: now[0]
+    assert reader.settings.repo_public_ttl_seconds == 60 < reader.settings.repo_meta_ttl_seconds
+    await reader.get_repo(ctx(), "octo-org", "hello-world")
+    gh.on(REPO, {**fx("repo.json"), "private": True, "visibility": "private"})
+    now[0] += 59
+    await reader.get_repo(ctx(), "octo-org", "hello-world")  # still inside the window: no request
+    assert gh.paths() == [REPO]
+    now[0] += 2
+    await expect("GITHUB_REPO_NOT_ALLOWED", reader.get_repo(ctx(), "octo-org", "hello-world"))
+    assert gh.paths() == [REPO, REPO]
+    # "private" is kept for the full metadata TTL: it can only refuse, never disclose.
+    now[0] += 500
+    await expect("GITHUB_REPO_NOT_ALLOWED", reader.get_repo(ctx(), "octo-org", "hello-world"))
+    assert gh.paths() == [REPO, REPO]
+
+
+def test_repo_public_ttl_setting():
+    assert load_github_settings({}).repo_public_ttl_seconds == 60
+    assert load_github_settings({"GITHUB_REPO_PUBLIC_TTL": "0"}).repo_public_ttl_seconds == 0
+    for bad in ("-1", "601", "1.5", "soon"):
+        with pytest.raises(ConfigError):
+            load_github_settings({"GITHUB_REPO_PUBLIC_TTL": bad})
+
+
 @pytest.mark.parametrize(("owner", "repo"), [("octo org", "x"), ("-bad", "x"), ("o", ".."), ("o", "a/b"), ("", "r")])
 async def test_invalid_owner_repo(reader, gh, owner, repo):
     await expect("INVALID_ARGUMENT", reader.get_repo(ctx(), owner, repo))
@@ -250,7 +292,7 @@ def test_repo_rules():
 async def test_private_repo_needs_a_grant(svc, reader, gh):
     gh.on(REPO, private_repo())
     svc.registry.create("guest", owner_name="访客", device_label="手机")
-    svc.registry.create("owner-dsh", owner_name="测试员", device_label="DSH", github_repos="*")
+    svc.registry.create("owner-desk", owner_name="测试员", device_label="Desktop", github_repos="*")
     svc.registry.create("scoped", owner_name="测试员", device_label="笔记本", github_repos="octo-org/*")
     svc.registry.create("other", owner_name="测试员", device_label="平板", github_repos="someone/else")
     payload = await expect("GITHUB_REPO_NOT_ALLOWED", reader.read_file(ctx("guest"), "octo-org", "hello-world", "src/app.py"))
@@ -259,10 +301,10 @@ async def test_private_repo_needs_a_grant(svc, reader, gh):
     await expect("GITHUB_REPO_NOT_ALLOWED", reader.get_repo(ctx("unknown"), "octo-org", "hello-world"))
     # nothing but the metadata lookup reached GitHub for the refused calls
     assert set(gh.paths()) == {REPO}
-    assert (await reader.read_file(ctx("owner-dsh"), "octo-org", "hello-world", "src/app.py"))["private"] is True
+    assert (await reader.read_file(ctx("owner-desk"), "octo-org", "hello-world", "src/app.py"))["private"] is True
     assert (await reader.get_repo(ctx("scoped"), "octo-org", "hello-world"))["visibility"] == "private"
-    svc.registry.revoke("owner-dsh")
-    await expect("GITHUB_REPO_NOT_ALLOWED", reader.get_repo(ctx("owner-dsh"), "octo-org", "hello-world"))
+    svc.registry.revoke("owner-desk")
+    await expect("GITHUB_REPO_NOT_ALLOWED", reader.get_repo(ctx("owner-desk"), "octo-org", "hello-world"))
 
 
 async def test_public_repo_open_to_every_client(svc, reader):
@@ -768,3 +810,33 @@ async def test_github_requests_share_one_http_client(reader, gh):
     assert client.is_closed
     await reader.list_commits(ctx(), "octo-org", "hello-world")  # closed pool: a new client is built on demand
     assert len(built) == 2 and len(gh.requests) == 4
+
+
+# ---- 0.11.0: a wall-clock limit per GitHub request ------------------------------------
+
+async def test_a_github_request_has_a_wall_clock_limit(svc, gh):
+    """GITHUB_TIMEOUT is per socket operation; a response that never completes
+    must still end, as GITHUB_TIMEOUT, and be booked as a failed request."""
+    import anyio
+
+    class Stalling(httpx2.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            await anyio.sleep(30)
+            return httpx2.Response(200, json={})
+
+    reader = svc.github
+    reader.client.settings = dataclasses.replace(reader.client.settings, total_timeout_seconds=0.1)
+    reader.client.transport = Stalling()
+    reader.client._pool = type(reader.client._pool)(reader.client._client)
+    body = await expect("GITHUB_TIMEOUT", reader.get_repo(ctx(), "octo-org", "hello-world"))
+    assert "0.1s" in body["message"]
+    with svc.db.connection() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT status, error_code FROM usage_upstream")]
+    assert rows == [{"status": "error", "error_code": "GITHUB_TIMEOUT"}]
+
+
+def test_github_total_timeout_setting():
+    assert load_github_settings({}).total_timeout_seconds == 120
+    assert load_github_settings({"GITHUB_TOTAL_TIMEOUT": "45"}).total_timeout_seconds == 45
+    with pytest.raises(ConfigError):
+        load_github_settings({"GITHUB_TOTAL_TIMEOUT": "0"})

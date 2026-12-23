@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import httpx2
-
-import logging
 
 from app.admin.secrets import SecretStore
 from app.config import Settings

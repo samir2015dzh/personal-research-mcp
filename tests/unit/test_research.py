@@ -532,7 +532,7 @@ async def test_cancel_queued_and_running(gated, upstream, research_web):
 
 
 async def test_cancel_between_claim_and_task_start_is_not_lost(services, upstream, research_web):
-    """Round 7 (Muse's round 5 review): a cancel that lands after `kick` has
+    """Round 7 (the round 5 review): a cancel that lands after `kick` has
     claimed the job (DB status running) but before its task has started (no
     budget registered yet) must still stop the job. Before the fix `_run` only
     looked at the snapshot taken at claim time, so the job ran to completion."""

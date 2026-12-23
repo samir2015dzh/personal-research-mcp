@@ -933,7 +933,7 @@ def audit_rows(services, action="client_grant_changed"):
 @pytest.fixture
 def two_clients(admin_services):
     admin_services.registry.create("phone-a", owner_name="测试员", device_label="手机 A")
-    admin_services.registry.create("dsh-b", owner_name="测试员", device_label="DSH B", github_repos="acme/*")
+    admin_services.registry.create("desk-b", owner_name="测试员", device_label="Desktop B", github_repos="acme/*")
     return admin_services
 
 
@@ -942,13 +942,13 @@ async def test_clients_table_shows_grants_and_one_closed_block_each(two_clients)
     page = (await c.get("/")).text
     cells = re.findall(r'<td class="grant-cell">(.*?)</td>', page)
     assert sorted(cells) == ["acme/*", "只读公开仓"]
-    a, b = grant_fold(page, "phone-a"), grant_fold(page, "dsh-b")
+    a, b = grant_fold(page, "phone-a"), grant_fold(page, "desk-b")
     assert a.group(1) is None and b.group(1) is None  # collapsed until clicked
     assert 'value="public" checked' in a.group(3) and 'value="list" checked' in b.group(3)
     assert 'value="acme/*"' in b.group(3) and "GitHub：<b class=\"grant-now\">acme/*</b>" in b.group(2)
     # each block's grant control has its own ids, so the labels toggle the right radios
     assert 'id="g-phone-a-all"' in a.group(3) and 'for="g-phone-a-all"' in a.group(3)
-    assert 'id="g-dsh-b-all"' in b.group(3) and page.count('id="g-phone-a-all"') == 1
+    assert 'id="g-desk-b-all"' in b.group(3) and page.count('id="g-phone-a-all"') == 1
     # the round-12 create form keeps its own ids
     assert 'id="gh-all"' in grant_block(page)
 
@@ -965,7 +965,7 @@ async def test_widening_to_all_needs_the_confirmation_in_place(two_clients, capl
     assert "没有修改" in fold.group(3) and "没有勾选下面的风险确认" in fold.group(3)
     assert 'value="all" checked' in fold.group(3)
     assert "没有勾选" not in r.text.split('id="cg-phone-a"')[0]  # ... and nowhere before it
-    assert grant_fold(r.text, "dsh-b").group(1) is None and audit_rows(two_clients) == []
+    assert grant_fold(r.text, "desk-b").group(1) is None and audit_rows(two_clients) == []
     with caplog.at_level(logging.WARNING, logger="app.admin"):
         r = await c.post("/clients/phone-a/grant",
                          data={**form, "github_mode": "all", "confirm_all_repos": "yes"})
@@ -1034,7 +1034,7 @@ async def test_invalid_scope_gives_the_cli_error_in_place(two_clients):
     from app.services.clients import ClientError
 
     with pytest.raises(ClientError) as cli_error:
-        two_clients.registry.update("dsh-b", github_repos="not/a/repo")
+        two_clients.registry.update("desk-b", github_repos="not/a/repo")
     c, _ = await logged_in(two_clients)
     form = edit_form((await c.get("/")).text, "phone-a")
     r = await c.post("/clients/phone-a/grant", data={**form, "github_mode": "list", "github_repos": "not/a/repo"})
@@ -1062,17 +1062,17 @@ async def test_edit_refusals_are_shown_in_that_block(two_clients, override, frag
 
 async def test_stale_form_never_overwrites_a_change_made_elsewhere(two_clients):
     c, _ = await logged_in(two_clients)
-    form = edit_form((await c.get("/")).text, "dsh-b")
+    form = edit_form((await c.get("/")).text, "desk-b")
     assert form["was"] == "acme/*"
-    two_clients.registry.update("dsh-b", github_repos="acme/only-this")  # e.g. `client set` on the server
-    r = await c.post("/clients/dsh-b/grant", data={**form, "github_mode": "all", "confirm_all_repos": "yes"})
-    assert r.status_code == 409 and two_clients.registry.get("dsh-b").github_repos == "acme/only-this"
-    fold = grant_fold(r.text, "dsh-b")
+    two_clients.registry.update("desk-b", github_repos="acme/only-this")  # e.g. `client set` on the server
+    r = await c.post("/clients/desk-b/grant", data={**form, "github_mode": "all", "confirm_all_repos": "yes"})
+    assert r.status_code == 409 and two_clients.registry.get("desk-b").github_repos == "acme/only-this"
+    fold = grant_fold(r.text, "desk-b")
     assert "已在别处被改成「acme/only-this」" in fold.group(3)
     assert 'value="list" checked' in fold.group(3) and 'value="acme/only-this"' in fold.group(3)
     assert 'name="was" value="acme/only-this"' in fold.group(3)  # a fresh submit from here works
-    r = await c.post("/clients/dsh-b/grant", data={**edit_form(r.text, "dsh-b"), "github_mode": "public"})
-    assert r.status_code == 303 and two_clients.registry.get("dsh-b").github_repos is None
+    r = await c.post("/clients/desk-b/grant", data={**edit_form(r.text, "desk-b"), "github_mode": "public"})
+    assert r.status_code == 303 and two_clients.registry.get("desk-b").github_repos is None
 
 
 async def test_grant_change_requires_login_csrf_origin_and_a_known_client(two_clients):
@@ -1100,6 +1100,118 @@ async def test_grant_change_audit_names_the_sso_user(sso_services):
 
 
 async def test_revoked_client_block_is_marked(two_clients):
-    two_clients.registry.revoke("dsh-b")
+    two_clients.registry.revoke("desk-b")
     c, _ = await logged_in(two_clients)
-    assert "已吊销" in grant_fold((await c.get("/")).text, "dsh-b").group(2)
+    assert "已吊销" in grant_fold((await c.get("/")).text, "desk-b").group(2)
+
+
+# ---- 0.11.0: change quotas and revoke a token from the client's block -----------------
+
+def quota_form(page: str, client_id: str) -> dict[str, str]:
+    body = grant_fold(page, client_id).group(3)
+    form = re.search(r'<form class="client-quota".*?</form>', body, re.S).group(0)
+    return {"csrf": csrf_of(form),
+            "was_daily": re.search(r'name="was_daily" value="([^"]*)"', form).group(1),
+            "was_monthly": re.search(r'name="was_monthly" value="([^"]*)"', form).group(1)}
+
+
+async def test_quota_change_saves_audits_and_shows_in_the_block(two_clients):
+    c, _ = await logged_in(two_clients)
+    page = (await c.get("/")).text
+    assert '限额：<b class="quota-now">每日 不限 / 每月 不限</b>' in grant_fold(page, "phone-a").group(2)
+    form = quota_form(page, "phone-a")
+    r = await c.post("/clients/phone-a/quota", data={**form, "daily_quota": "50", "monthly_quota": ""})
+    assert r.status_code == 303 and r.headers["location"] == "/#cg-phone-a"
+    got = two_clients.registry.get("phone-a")
+    assert (got.daily_quota, got.monthly_quota) == (50, None)
+    assert audit_rows(two_clients, "client_quota_changed") == [
+        "phone-a · 限额：每日 不限 / 每月 不限 → 每日 50 / 每月 不限 · 口令会话"]
+    page = (await c.get("/")).text
+    fold = grant_fold(page, "phone-a")
+    assert fold.group(1) and "已保存：限额" in fold.group(3) and "每日 50 / 每月 不限" in fold.group(2)
+    assert "已保存：限额" not in (await c.get("/")).text  # shown once
+    # the quota is the one the tools enforce (same column the CLI writes)
+    assert quota_form(page, "phone-a")["was_daily"] == "50"
+
+
+@pytest.mark.parametrize(("fields", "status", "fragment"), [
+    ({"daily_quota": "-1", "monthly_quota": ""}, 400, "非负整数"),
+    ({"daily_quota": "1.5", "monthly_quota": ""}, 400, "非负整数"),
+    ({"daily_quota": "", "monthly_quota": "lots"}, 400, "非负整数"),
+    ({"daily_quota": "", "monthly_quota": ""}, 400, "限额没有变化"),
+])
+async def test_quota_change_refusals_stay_in_the_block(two_clients, fields, status, fragment):
+    c, _ = await logged_in(two_clients)
+    form = quota_form((await c.get("/")).text, "phone-a")
+    r = await c.post("/clients/phone-a/quota", data={**form, **fields})
+    assert r.status_code == status
+    fold = grant_fold(r.text, "phone-a")
+    assert fold.group(1) and fragment in fold.group(3) and "quota-err" in fold.group(3)
+    assert grant_fold(r.text, "desk-b").group(1) is None
+    got = two_clients.registry.get("phone-a")
+    assert (got.daily_quota, got.monthly_quota) == (None, None)
+    assert audit_rows(two_clients, "client_quota_changed") == []
+
+
+async def test_quota_form_opened_before_a_cli_change_is_refused(two_clients):
+    c, _ = await logged_in(two_clients)
+    form = quota_form((await c.get("/")).text, "phone-a")
+    two_clients.registry.update("phone-a", daily_quota=7)  # the CLI, meanwhile
+    r = await c.post("/clients/phone-a/quota", data={**form, "daily_quota": "500", "monthly_quota": ""})
+    assert r.status_code == 409 and "已在别处被改成" in r.text
+    assert two_clients.registry.get("phone-a").daily_quota == 7
+    assert quota_form(r.text, "phone-a")["was_daily"] == "7"  # the form now carries the current value
+
+
+async def test_revoke_needs_the_confirmation_then_the_token_stops_working(two_clients):
+    token = two_clients.registry.create("tablet-c", owner_name="测试员", device_label="平板 C")
+    assert two_clients.registry.authenticate(token) is not None
+    c, csrf = await logged_in(two_clients)
+    r = await c.post("/clients/tablet-c/revoke", data={"csrf": csrf})
+    assert r.status_code == 400
+    fold = grant_fold(r.text, "tablet-c")
+    assert fold.group(1) and "没有吊销" in fold.group(3)
+    assert two_clients.registry.authenticate(token) is not None and audit_rows(two_clients, "client_revoked") == []
+
+    r = await c.post("/clients/tablet-c/revoke", data={"csrf": csrf, "confirm_revoke": "yes"})
+    assert r.status_code == 303 and r.headers["location"] == "/#cg-tablet-c"
+    assert two_clients.registry.authenticate(token) is None
+    assert not two_clients.registry.get("tablet-c").enabled
+    assert audit_rows(two_clients, "client_revoked") == ["tablet-c · 口令会话"]
+    page = (await c.get("/")).text
+    fold = grant_fold(page, "tablet-c")
+    assert fold.group(1) and "已吊销：这枚令牌从下一次请求起失效" in fold.group(3)
+    # a revoked token has nothing left to revoke or meter: those two forms are gone, others keep theirs
+    assert "client-revoke" not in fold.group(3) and "client-quota" not in fold.group(3)
+    assert "client-revoke" in grant_fold(page, "phone-a").group(3)
+    # revoking again (a stale tab) changes nothing and says so
+    r = await c.post("/clients/tablet-c/revoke", data={"csrf": csrf, "confirm_revoke": "yes"})
+    assert r.status_code == 409 and "此前已被吊销" in r.text
+    assert audit_rows(two_clients, "client_revoked") == ["tablet-c · 口令会话"]
+    r = await c.post("/clients/tablet-c/quota", data={"csrf": csrf, "was_daily": "", "was_monthly": "",
+                                                       "daily_quota": "5", "monthly_quota": ""})
+    assert r.status_code == 409 and two_clients.registry.get("tablet-c").daily_quota is None
+
+
+@pytest.mark.parametrize("action", ["quota", "revoke"])
+async def test_quota_and_revoke_require_login_csrf_origin_and_a_known_client(two_clients, action):
+    good = {"confirm_revoke": "yes", "was_daily": "", "was_monthly": "", "daily_quota": "9", "monthly_quota": ""}
+    anon = client_for(build_admin_app(two_clients))
+    r = await anon.post(f"/clients/phone-a/{action}", data=good)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    c, csrf = await logged_in(two_clients)
+    assert (await c.post(f"/clients/phone-a/{action}", data={**good, "csrf": "forged"})).status_code == 403
+    r = await c.post(f"/clients/phone-a/{action}", data={**good, "csrf": csrf}, headers={"origin": "https://evil.example"})
+    assert r.status_code == 403
+    assert (await c.post(f"/clients/nobody/{action}", data={**good, "csrf": csrf})).status_code == 404
+    got = two_clients.registry.get("phone-a")
+    assert got.enabled and got.daily_quota is None
+
+
+async def test_revoke_audit_names_the_sso_user(sso_services):
+    sso_services.registry.create("phone-a", owner_name="测试员", device_label="手机 A")
+    c = client_for(build_admin_app(sso_services))
+    page = (await c.get("/", headers=SSO)).text
+    r = await c.post("/clients/phone-a/revoke", data={"csrf": csrf_of(page), "confirm_revoke": "yes"})
+    assert r.status_code == 303
+    assert audit_rows(sso_services, "client_revoked") == ["phone-a · SSO alice"]

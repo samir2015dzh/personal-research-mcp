@@ -81,10 +81,14 @@ class SafeTarget:
     def pinned_ip(self) -> str:
         return self.addresses[0]
 
-    def pinned_url(self) -> str:
-        """The URL with its host replaced by the validated IP (connect target)."""
+    def pinned_url(self, ip: str | None = None) -> str:
+        """The URL with its host replaced by a validated IP (connect target):
+        the first address, or `ip`, which must be one of `addresses`."""
         parts = urlsplit(self.url)
-        ip = self.pinned_ip
+        if ip is None:
+            ip = self.pinned_ip
+        elif ip not in self.addresses:
+            raise ValueError("not one of this target's validated addresses")
         host = f"[{ip}]" if ":" in ip else ip
         default = 443 if self.scheme == "https" else 80
         netloc = host if self.port == default else f"{host}:{self.port}"

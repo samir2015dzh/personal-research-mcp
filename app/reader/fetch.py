@@ -4,6 +4,11 @@
   by `check_url`; the request then connects to that validated IP (URL host
   rewritten to the IP, `Host` header and TLS SNI / certificate check keep the
   real hostname), so DNS rebinding cannot swap the address after the check.
+- A host with several addresses: when the connection to one cannot be set up
+  (refused, unreachable, connect timeout -- typically an AAAA record on a
+  network without IPv6), the next validated address is tried, at most
+  MAX_ADDRESS_ATTEMPTS per hop. Only addresses `check_url` already approved
+  are ever used, and nothing is retried once a connection exists.
 - Redirects are followed by hand, at most `max_redirects`.
 - Environment proxies are ignored (trust_env=False): a proxy would make the
   connect target unverifiable.
@@ -42,6 +47,7 @@ TEXT_TYPES = (
 )
 NO_BODY_TYPES = ("application/pdf", "image/", "audio/", "video/")
 SNIFF_BYTES = 1024
+MAX_ADDRESS_ATTEMPTS = 3  # validated addresses of one host tried when connecting fails
 
 
 class FetchError(Exception):
@@ -167,19 +173,29 @@ class Fetcher:
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         }
         extensions = {"sni_hostname": target.host} if target.scheme == "https" else {}
-        request = client.build_request("GET", target.pinned_url(), headers=headers, extensions=extensions)
-        try:
-            return await client.send(request, stream=True)
-        except httpx2.ConnectTimeout:
-            raise FetchError(
-                "FETCH_TIMEOUT", f"could not connect within {self.connect_timeout:g}s", url=target.url
-            ) from None
-        except httpx2.TimeoutException:
-            raise FetchError("FETCH_TIMEOUT", f"no response within {self.timeout:g}s", url=target.url) from None
-        except httpx2.HTTPError as exc:
-            text = str(exc).lower()
-            code = "TLS_ERROR" if ("ssl" in text or "certificate" in text) else "NETWORK_ERROR"
-            raise FetchError(code, f"{type(exc).__name__}", url=target.url) from None
+        addresses = target.addresses[:MAX_ADDRESS_ATTEMPTS]
+        for attempt, ip in enumerate(addresses, start=1):
+            last = attempt == len(addresses)
+            request = client.build_request("GET", target.pinned_url(ip), headers=headers, extensions=extensions)
+            try:
+                return await client.send(request, stream=True)
+            except httpx2.ConnectTimeout:
+                if not last:
+                    continue
+                raise FetchError(
+                    "FETCH_TIMEOUT", f"could not connect within {self.connect_timeout:g}s", url=target.url
+                ) from None
+            except httpx2.TimeoutException:
+                raise FetchError("FETCH_TIMEOUT", f"no response within {self.timeout:g}s", url=target.url) from None
+            except httpx2.HTTPError as exc:
+                text = str(exc).lower()
+                tls = "ssl" in text or "certificate" in text
+                # Another address only helps when no connection came about. A TLS
+                # failure is the host's answer (same certificate behind every address).
+                if isinstance(exc, httpx2.ConnectError) and not tls and not last:
+                    continue
+                raise FetchError("TLS_ERROR" if tls else "NETWORK_ERROR", f"{type(exc).__name__}", url=target.url) from None
+        raise AssertionError("unreachable: a SafeTarget always has an address")  # pragma: no cover
 
     async def _read(
         self, response: httpx2.Response, requested: str, target: SafeTarget, redirects: list[str]

@@ -105,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     add = cs.add_parser("add", help="issue a token and print it once")
     add.add_argument("client_id")
     add.add_argument("--owner", required=True, help="the person using the token, e.g. alice")
-    add.add_argument("--device", required=True, help="device / client app, e.g. 'laptop DSH'")
+    add.add_argument("--device", required=True, help="device / client app, e.g. 'laptop desktop app'")
     add.add_argument("--daily-quota", type=_quota_arg, default=None, help="calls per day (default unlimited)")
     add.add_argument("--monthly-quota", type=_quota_arg, default=None, help="calls per month (default unlimited)")
     add.add_argument("--github-repos", default=None, help=GITHUB_REPOS_HELP)

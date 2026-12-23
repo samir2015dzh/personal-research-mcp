@@ -1,2 +1,4 @@
 -r requirements.txt
 pytest==9.2.0
+# Lint (CI gate, see pyproject.toml [tool.ruff]).
+ruff==0.17.8

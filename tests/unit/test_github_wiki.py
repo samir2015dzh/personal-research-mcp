@@ -190,7 +190,7 @@ async def test_disabled_missing_and_private_wikis(svc, gh, remote):
     with pytest.raises(GitHubError) as e:
         await svc.github.get_wiki(ctx("guest"), "octo-org", "secret")
     assert e.value.code == "GITHUB_REPO_NOT_ALLOWED"
-    svc.registry.create("owner", owner_name="测试员", device_label="DSH", github_repos="octo-org/secret")
+    svc.registry.create("owner", owner_name="测试员", device_label="Desktop", github_repos="octo-org/secret")
     assert (await svc.github.get_wiki(ctx("owner"), "octo-org", "secret"))["count"] == 4
 
 
