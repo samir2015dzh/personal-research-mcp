@@ -1,5 +1,5 @@
 """Round 7: per-client rate limit (token bucket per client token, 60/min,
-burst 20, HTTP 429 + Retry-After), checked against Muse's acceptance list:
+burst 20, HTTP 429 + Retry-After), checked against the work order's acceptance list:
 steady 61/min is limited, a burst of 21 is limited, a 429 carries
 Retry-After and books no usage, two tokens do not affect each other, and
 /healthz is never limited."""

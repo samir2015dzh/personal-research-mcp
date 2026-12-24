@@ -46,6 +46,12 @@ What it does:
   like `client set --github-repos`. Refusals and the saved notice appear inside
   that client's block; each change is audited as old -> new; a form whose grant
   was changed elsewhere since it was opened is refused (409), never applied.
+- change an existing client's quotas and revoke its token (0.11.0), in the same
+  block: quotas go through ClientRegistry.update like `client set
+  --daily-quota / --monthly-quota` (same stale-form refusal as the grant);
+  revoking goes through ClientRegistry.revoke like `client revoke`, needs the
+  confirmation box next to the button ticked, takes effect on the token's next
+  request and cannot be undone. Both are audited with the acting session.
 """
 
 from __future__ import annotations
@@ -128,7 +134,8 @@ class Session:
     # The provider whose form was submitted last (round 11): its feedback is shown
     # in its own (opened) block. The redirect URLs stay as they were.
     last_provider: str | None = None
-    # Round 13: result of the last saved grant change, shown once inside that client's block.
+    # Result of the last saved change to a client (grant, quotas, revocation), shown once
+    # inside that client's block.
     grant_saved: tuple[str, str] | None = None
 
     def rotate_create_nonce(self) -> str:
@@ -239,7 +246,7 @@ def _esc(value: Any) -> str:
 
 
 def install_json(url: str, token: str) -> str:
-    """The `mcpServers` snippet DSH, RikkaHub & co. import as-is."""
+    """The `mcpServers` snippet MCP client apps import as-is."""
     return json.dumps(
         {
             "mcpServers": {
@@ -527,7 +534,7 @@ def build_admin_app(services: AppServices, settings: Settings | None = None) -> 
         except ClientError as exc:  # the registry re-validates with the CLI's rules
             return await refuse(str(exc))
         who = peer(request)
-        actor = f"SSO {session.user}" if session.source == EDGE_SSO_SOURCE and session.user else "口令会话"
+        actor = actor_of(session)
         change = f"{_grant_label(old)} → {_grant_label(updated.github_repos)}"
         detail = f"{client_id} · GitHub：{change} · {actor}"
         await anyio.to_thread.run_sync(lambda: store.audit("client_grant_changed", None, who, detail))
@@ -535,6 +542,96 @@ def build_admin_app(services: AppServices, settings: Settings | None = None) -> 
         if updated.github_repos == "*":
             logger.warning("admin: client %s was granted ALL private GitHub repositories by %s", client_id, who)
         session.grant_saved = (client_id, f"已保存：GitHub 授权 {change}")
+        return redirect(f"/#{_client_anchor(client_id)}")
+
+    def actor_of(session: Session) -> str:
+        return f"SSO {session.user}" if session.source == EDGE_SSO_SOURCE and session.user else "口令会话"
+
+    async def client_form(request: Request) -> Response | tuple[Session, dict[str, str], Any]:
+        """The checks every per-client form shares: Host / Origin, a session, the CSRF
+        token, a known client. Returns the refusal, or (session, form data, client)."""
+        if (bad := check_request(request)) is not None:
+            return bad
+        _, session = current(request)
+        if session is None:
+            return redirect("/login")
+        data = await form(request)
+        if not _matches_token(data.get("csrf", ""), session.csrf):
+            logger.warning("admin: CSRF token mismatch (peer %s)", peer(request))
+            return PlainTextResponse("invalid form token, reload the page", status_code=403, headers=SECURITY_HEADERS)
+        client_id = request.path_params["client_id"]
+        client = await anyio.to_thread.run_sync(lambda: registry.get(client_id))
+        if client is None:
+            return PlainTextResponse("unknown client", status_code=404, headers=SECURITY_HEADERS)
+        return session, data, client
+
+    async def change_quota(request: Request) -> Response:
+        """Change an existing client's daily / monthly quota (same rule and storage as
+        `client set --daily-quota / --monthly-quota`; empty = unlimited)."""
+        pre = await client_form(request)
+        if isinstance(pre, Response):
+            return pre
+        session, data, client = pre
+        client_id = client.client_id
+        values = {k: data.get(k, "").strip() for k in ("daily_quota", "monthly_quota")}
+        current_values = {"daily_quota": _quota_text(client.daily_quota),
+                          "monthly_quota": _quota_text(client.monthly_quota)}
+
+        async def refuse(message: str, status: int = 400, shown: dict[str, str] | None = None) -> Response:
+            return await render_index(session, None, status=status, grant_edit={
+                "client_id": client_id, "quota_values": shown or values, "quota_error": message})
+
+        if not client.enabled:
+            return await refuse("这枚令牌已吊销，限额不再生效，没有修改。", 409, current_values)
+        # Like the grant form: never overwrite a value changed elsewhere since the form was opened.
+        if (data.get("was_daily", ""), data.get("was_monthly", "")) != (
+                current_values["daily_quota"], current_values["monthly_quota"]):
+            return await refuse(f"这台设备的限额已在别处被改成「{_quota_label(client.daily_quota, client.monthly_quota)}」"
+                                "（CLI 或另一个页面）。下面已换成当前值，请核对后重新提交。", 409, current_values)
+        try:
+            daily, monthly = _optional_quota(values["daily_quota"]), _optional_quota(values["monthly_quota"])
+        except ClientError:
+            return await refuse("限额须为非负整数，留空 = 不限。")
+        if (daily, monthly) == (client.daily_quota, client.monthly_quota):
+            return await refuse(f"限额没有变化（仍为「{_quota_label(daily, monthly)}」）。")
+        try:
+            updated = await anyio.to_thread.run_sync(
+                lambda: registry.update(client_id, daily_quota=daily, monthly_quota=monthly))
+        except ClientError as exc:
+            return await refuse(str(exc))
+        who = peer(request)
+        change = (f"{_quota_label(client.daily_quota, client.monthly_quota)} → "
+                  f"{_quota_label(updated.daily_quota, updated.monthly_quota)}")
+        detail = f"{client_id} · 限额：{change} · {actor_of(session)}"
+        await anyio.to_thread.run_sync(lambda: store.audit("client_quota_changed", None, who, detail))
+        logger.info("admin: client %s quota changed (%s) by %s", client_id, change, who)
+        session.grant_saved = (client_id, f"已保存：限额 {change}")
+        return redirect(f"/#{_client_anchor(client_id)}")
+
+    async def revoke_client(request: Request) -> Response:
+        """Revoke an existing client's token (same storage as `client revoke`). The token
+        is refused from its next request on; there is no way back but a new device."""
+        pre = await client_form(request)
+        if isinstance(pre, Response):
+            return pre
+        session, data, client = pre
+        client_id = client.client_id
+
+        async def refuse(message: str, status: int = 400) -> Response:
+            return await render_index(session, None, status=status,
+                                      grant_edit={"client_id": client_id, "revoke_error": message})
+
+        if data.get("confirm_revoke") != "yes":
+            return await refuse(REVOKE_UNCONFIRMED)
+        try:
+            await anyio.to_thread.run_sync(lambda: registry.revoke(client_id))
+        except ClientError:  # revoked meanwhile (CLI or another tab)
+            return await refuse("这枚令牌此前已被吊销，无需再次操作。", 409)
+        who = peer(request)
+        await anyio.to_thread.run_sync(
+            lambda: store.audit("client_revoked", None, who, f"{client_id} · {actor_of(session)}"))
+        logger.warning("admin: client %s revoked by %s", client_id, who)
+        session.grant_saved = (client_id, "已吊销：这枚令牌从下一次请求起失效。")
         return redirect(f"/#{_client_anchor(client_id)}")
 
     async def update(request: Request) -> Response:
@@ -603,6 +700,8 @@ def build_admin_app(services: AppServices, settings: Settings | None = None) -> 
             Route("/providers/{provider}", update, methods=["POST"]),
             Route("/clients", create_client, methods=["POST"]),
             Route("/clients/{client_id}/grant", change_grant, methods=["POST"]),
+            Route("/clients/{client_id}/quota", change_quota, methods=["POST"]),
+            Route("/clients/{client_id}/revoke", revoke_client, methods=["POST"]),
             Route("/healthz", healthz, methods=["GET"]),
         ]
     )
@@ -1005,6 +1104,9 @@ code.copyable { user-select: all; padding: 3px 8px; }
 .grant-edit { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
 .grant-edit h3 { font-size: 14px; margin: 0 0 4px; }
 .grant-edit .fold-panel .grant { margin: 0; }
+.client-quota, .client-revoke { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.client-quota h4, .client-revoke h4 { margin: 0 0 8px; font-size: 13.5px; font-weight: 600; }
+.client-revoke .confirm { display: inline-flex; align-items: center; gap: 6px; }
 .grant-warn{display:none}.grant input[type=radio][value=all]:checked~.grant-warn{display:block}
 .grant input[type=radio][value=all]:checked ~ .grant-warn {
   animation: msg-in 0.18s ease-out;
@@ -1355,6 +1457,58 @@ def _client_anchor(client_id: str) -> str:
     return f"cg-{client_id}"
 
 
+REVOKE_UNCONFIRMED = "没有吊销：请先勾选按钮旁的确认框。吊销后这枚令牌立即失效，且不能恢复。"
+
+
+def _quota_text(value: int | None) -> str:
+    """A quota as its form field shows it ('' = unlimited)."""
+    return "" if value is None else str(value)
+
+
+def _quota_label(daily: int | None, monthly: int | None) -> str:
+    return f"每日 {'不限' if daily is None else daily} / 每月 {'不限' if monthly is None else monthly}"
+
+
+def _quota_form(c: Any, csrf: str, anchor: str, mine: dict[str, Any] | None) -> str:
+    cid = c.client_id
+    values = (mine or {}).get("quota_values") or {"daily_quota": _quota_text(c.daily_quota),
+                                                  "monthly_quota": _quota_text(c.monthly_quota)}
+    error = (mine or {}).get("quota_error")
+    err = f'<div class="msg err quota-err">没有修改：{_esc(error)}</div>' if error else ""
+
+    def box(name: str, label: str) -> str:
+        return (f'<div><label for="q-{_esc(cid)}-{name}">{label} <span class="hint">· 留空 = 不限</span></label>'
+                f'<input id="q-{_esc(cid)}-{name}" type="text" name="{name}" value="{_esc(values.get(name, ""))}" '
+                'inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false"></div>')
+
+    return (
+        f'<form class="client-quota" method="post" action="/clients/{_esc(cid)}/quota#{_esc(anchor)}" autocomplete="off">'
+        f'<input type="hidden" name="csrf" value="{_esc(csrf)}">'
+        f'<input type="hidden" name="was_daily" value="{_esc(_quota_text(c.daily_quota))}">'
+        f'<input type="hidden" name="was_monthly" value="{_esc(_quota_text(c.monthly_quota))}">'
+        '<h4>调用限额</h4>' + err
+        + '<div class="grid-2">' + box("daily_quota", "每日次数") + box("monthly_quota", "每月次数") + "</div>"
+        '<div class="row"><button type="submit">保存限额</button></div></form>'
+    )
+
+
+def _revoke_form(c: Any, csrf: str, anchor: str, mine: dict[str, Any] | None) -> str:
+    cid = c.client_id
+    error = (mine or {}).get("revoke_error")
+    err = f'<div class="msg err revoke-err">{_esc(error)}</div>' if error else ""
+    return (
+        f'<form class="client-revoke" method="post" action="/clients/{_esc(cid)}/revoke#{_esc(anchor)}" autocomplete="off">'
+        f'<input type="hidden" name="csrf" value="{_esc(csrf)}">'
+        '<h4>吊销令牌</h4>' + err
+        + '<p class="sub">设备丢失、令牌泄露或不再使用时吊销。这枚令牌从下一次请求起失效，不能恢复；'
+        '要再用这台设备须新建。它已经在跑的研究任务会按预算跑完，但结果取不回。</p>'
+        f'<div class="row"><label class="confirm" for="rv-{_esc(cid)}">'
+        f'<input id="rv-{_esc(cid)}" type="checkbox" name="confirm_revoke" value="yes" required> '
+        '我确认吊销这枚令牌</label>'
+        '<span class="push-right"><button type="submit" class="danger">吊销</button></span></div></form>'
+    )
+
+
 def _grant_edit_section(clients: list[Any], csrf: str, edit: dict[str, Any] | None) -> str:
     """Round 13: one collapsed block per existing client to change its GitHub grant.
 
@@ -1377,8 +1531,17 @@ def _grant_edit_section(clients: list[Any], csrf: str, edit: dict[str, Any] | No
         summary = (
             f'<h2><code>{_esc(cid)}</code></h2><span class="fold-meta">'
             f'<span>{_esc(c.owner_name or "")} · {_esc(c.device_label or "")}</span>'
-            f'<span>GitHub：<b class="grant-now">{_esc(_grant_label(c.github_repos))}</b></span>{state}</span>'
+            f'<span>GitHub：<b class="grant-now">{_esc(_grant_label(c.github_repos))}</b></span>'
+            f'<span>限额：<b class="quota-now">{_esc(_quota_label(c.daily_quota, c.monthly_quota))}</b></span>'
+            f'{state}</span>'
         )
+        # Quotas and revocation only make sense for a token that still works.
+        if c.enabled:
+            more = _quota_form(c, csrf, anchor, mine) + _revoke_form(c, csrf, anchor, mine)
+        else:
+            # ...but a form from a stale tab can still arrive: its refusal is shown all the same.
+            late = (mine or {}).get("quota_error") or (mine or {}).get("revoke_error")
+            more = f'<div class="msg err">{_esc(late)}</div>' if late else ""
         body = (
             '<div class="fold-panel">' + ok_html
             + f'<form method="post" action="/clients/{_esc(cid)}/grant#{_esc(anchor)}" autocomplete="off">'
@@ -1386,14 +1549,15 @@ def _grant_edit_section(clients: list[Any], csrf: str, edit: dict[str, Any] | No
             f'<input type="hidden" name="was" value="{_esc(c.github_repos or "")}">'
             + _grant_fieldset(values, (mine or {}).get("error"), prefix=f"g-{cid}", field_id=f"grant-{cid}",
                               text_id=f"g-{cid}-repos", verb="没有修改", public_label="只读公开仓")
-            + '<div class="row"><button type="submit">保存授权</button></div></form></div>'
+            + '<div class="row"><button type="submit">保存授权</button></div></form>' + more + "</div>"
         )
         blocks.append(_fold(anchor, summary, body, open_=mine is not None))
     return (
-        '<div class="grant-edit" id="client-grants"><h3>修改 GitHub 授权</h3>'
+        '<div class="grant-edit" id="client-grants"><h3>管理设备：GitHub 授权、限额与吊销</h3>'
         '<p class="sub">点开某个设备即可修改它可读的 GitHub 私人仓范围，规则与新建设备相同；'
-        '改为「全部私人仓」须当场勾选风险确认，收窄或改指定仓库不需要。与服务器 CLI '
-        '<code>client set --github-repos</code> 用同一套校验与存储，每次修改都记入下方「最近操作」。</p>'
+        '改为「全部私人仓」须当场勾选风险确认，收窄或改指定仓库不需要。同一处还可以改调用限额、吊销令牌。'
+        '与服务器 CLI <code>client set</code> / <code>client revoke</code> 用同一套校验与存储，'
+        '每次修改都记入下方「最近操作」。</p>'
         + "".join(blocks) + "</div>"
     )
 
@@ -1449,7 +1613,7 @@ def _client_created_body(client_id: str, owner: str, device: str, daily: int | N
         '<div class="msg err"><strong>只显示这一次。</strong>令牌明文不在服务端保存，离开、刷新或返回这页后都无法再取回；'
         '丢了只能吊销后重建。请现在复制保存。</div>'
         '<section class="card"><div class="card-head"><h2>安装 JSON</h2>'
-        '<p class="sub">两种用法：整段贴给 DSH，让模型写进它的 MCP 配置；或在手机端（RikkaHub 等）用「导入」粘贴。'
+        '<p class="sub">两种用法：整段贴给桌面端的模型，让它写进自己的 MCP 配置；或在手机端 App 里用「导入」粘贴。'
         f'服务器名 <code>{INSTALL_SERVER_NAME}</code>、传输 <code>{INSTALL_TRANSPORT}</code> 照写，不要改成带连字符的名字。</p></div>'
         '<div class="card-bar"><label for="install" style="margin:0">一键复制，或在文本框内长按 / 全选复制</label>'
         '<button type="button" class="copy-btn" data-copy="install">复制安装 JSON</button></div>'

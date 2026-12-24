@@ -13,6 +13,7 @@ from mcp import Client
 
 from app.main import build_mcp
 from app.providers.base import SearchRequest
+from app.reader.fetch import Fetcher, FetchError
 from app.reader.service import ReadFailed
 from tests.conftest import TEST_KEYS, WEB_DATA
 
@@ -575,3 +576,61 @@ def test_reader_timeouts_from_config(make_services):
 
     with pytest.raises(ConfigError):
         make_services(mutate=lambda raw: raw["reader"].update(fetch_connect_timeout_seconds=0))
+
+
+# ---- 0.11.0: several validated addresses, in-flight merging ----------------------------
+
+def _dead(ips: set[str], exc: type[Exception] = httpx2.ConnectError):
+    """A page handler that cannot be connected to on `ips` and answers on the others."""
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host in ips:
+            raise exc("no route")
+        return httpx2.Response(200, headers={"content-type": "text/html"}, content=b"<p>hello</p>")
+    return handler
+
+
+@pytest.mark.parametrize("exc", [httpx2.ConnectError, httpx2.ConnectTimeout])
+async def test_fetch_tries_the_next_validated_address_when_connecting_fails(web, exc):
+    """The fetcher used to connect to the first address only: an AAAA record on a
+    network without IPv6 failed the fetch although the A record worked."""
+    web.site("dual.example.org", ["2606:2800:220:1::1", "93.184.216.34"])
+    web.page("https://dual.example.org/", _dead({"2606:2800:220:1::1"}, exc))
+    got = await Fetcher(user_agent="t", transport=web.transport, resolver=web.resolve).fetch("https://dual.example.org/")
+    assert got.http_status == 200 and got.body == b"<p>hello</p>"
+    assert [r.url.host for r in web.requests] == ["2606:2800:220:1::1", "93.184.216.34"]
+    # same request on both: real host in Host and SNI, never the IP
+    assert {r.headers["host"] for r in web.requests} == {"dual.example.org"}
+    assert {r.extensions["sni_hostname"] for r in web.requests} == {"dual.example.org"}
+
+
+async def test_fetch_address_attempts_are_capped_and_only_for_connect_failures(web):
+    ips = [f"93.184.216.{i}" for i in range(1, 6)]
+    web.site("down.example.org", ips)
+    web.page("https://down.example.org/", _dead(set(ips)))
+    with pytest.raises(FetchError) as e:
+        await Fetcher(user_agent="t", transport=web.transport, resolver=web.resolve).fetch("https://down.example.org/")
+    assert e.value.code == "NETWORK_ERROR" and [r.url.host for r in web.requests] == ips[:3]
+
+    # a failure after the connection exists (here: reading the response) is not retried elsewhere
+    web.requests.clear()
+    web.site("flaky.example.org", ips)
+    web.page("https://flaky.example.org/", _dead(set(ips), httpx2.ReadError))
+    with pytest.raises(FetchError):
+        await Fetcher(user_agent="t", transport=web.transport, resolver=web.resolve).fetch("https://flaky.example.org/")
+    assert [r.url.host for r in web.requests] == ips[:1]
+    # nor is a TLS failure: every address serves the same certificate
+    web.requests.clear()
+    web.site("tls.example.org", ips)
+    web.page("https://tls.example.org/", lambda r: (_ for _ in ()).throw(httpx2.ConnectError("SSL: CERTIFICATE_VERIFY_FAILED")))
+    with pytest.raises(FetchError) as e:
+        await Fetcher(user_agent="t", transport=web.transport, resolver=web.resolve).fetch("https://tls.example.org/")
+    assert e.value.code == "TLS_ERROR" and len(web.requests) == 1
+
+
+def test_pinned_url_refuses_an_address_that_was_not_validated():
+    from app.reader.url_security import SafeTarget
+
+    t = SafeTarget("https://a.example.org/x", "https", "a.example.org", 443, ("93.184.216.34", "93.184.216.35"))
+    assert t.pinned_url("93.184.216.35") == "https://93.184.216.35/x"
+    with pytest.raises(ValueError):
+        t.pinned_url("10.0.0.1")

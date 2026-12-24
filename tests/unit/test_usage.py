@@ -157,7 +157,7 @@ def test_interrupted_rows_still_count(registry, usage):
 
 
 def test_summary_by_owner_and_client_with_costs(registry, usage, clock):
-    registry.create("dsh", owner_name="测试员", device_label="test device")
+    registry.create("desk", owner_name="测试员", device_label="test device")
     registry.create("cc", owner_name="测试员", device_label="笔记本 Claude Code")
     registry.create("bob", owner_name="Bob", device_label="codex", daily_quota=1)
 
@@ -168,14 +168,14 @@ def test_summary_by_owner_and_client_with_costs(registry, usage, clock):
         usage.finish_upstream(up, UpstreamOutcome(status="ok", billed_units=units, estimated_cost=cost, result_count=3))
         usage.finish_call(uid, OK, CallSummary(providers=[provider], result_count=3), 10)
 
-    call("dsh", "bocha", 1, 0.036, "CNY")
+    call("desk", "bocha", 1, 0.036, "CNY")
     call("cc", "deepseek", 1, 0.005, "CNY")
     call("cc", "tavily", 2, None, "USD", unit="credit")
     call("bob", "anysearch", 1, 0.0, "USD")
     with pytest.raises(QuotaExceeded):
         usage.begin_call("bob", "search_web")
     clock.advance(days=1)
-    call("dsh", "bocha", 1, 0.036, "CNY")
+    call("desk", "bocha", 1, 0.036, "CNY")
 
     by_owner = usage.summary(by="owner", period="day")
     key = {(r["period"], r["owner"]): r for r in by_owner}
@@ -186,7 +186,7 @@ def test_summary_by_owner_and_client_with_costs(registry, usage, clock):
     assert key[("2026-11-15", "测试员")]["calls"] == 1
 
     monthly = usage.summary(by="client", period="month", owner_name="测试员")
-    assert {(r["period"], r["client"], r["calls"]) for r in monthly} == {("2026-11", "dsh", 2), ("2026-11", "cc", 2)}
+    assert {(r["period"], r["client"], r["calls"]) for r in monthly} == {("2026-11", "desk", 2), ("2026-11", "cc", 2)}
 
     only_day2 = usage.summary(since=datetime(2026, 11, 15, tzinfo=UTC))
     assert [(r["period"], r["owner"]) for r in only_day2] == [("2026-11-15", "测试员")]

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 from pathlib import Path
 
@@ -273,3 +274,142 @@ async def test_a_metadata_failure_does_not_fail_a_paid_read(services, upstream, 
     p = (await services.reader.read("https://docs.example.org/asyncio")).payload
     assert p["extraction"]["tier"] == "tavily" and p["content"] and p["title"] is None
 
+
+
+# ---- 0.11.0: identical read_url calls in flight are merged, like identical searches -----
+
+PAGE = "https://docs.example.org/guide"
+
+
+def _article(web) -> None:
+    web.html(PAGE, (WEB_DATA / "article.html").read_text(encoding="utf-8"))
+
+
+async def test_identical_reads_in_flight_walk_the_chain_once(make_services, upstream, web, slow):
+    slow({"tavily": 0.2})
+    _article(web)
+    services = make_services()
+    outs: list = [None] * 4
+
+    async def one(i: int) -> None:
+        outs[i] = await services.reader.read(PAGE, client_id=f"device-{i}")
+
+    async with anyio.create_task_group() as tg:
+        for i in range(4):
+            tg.start_soon(one, i)
+    assert len(upstream.calls("tavily")) == 1  # one paid Extract, not four
+    assert len(web.requests) == 1  # one probe
+    assert sorted(o.cache_hit for o in outs) == [False, True, True, True]
+    assert len({o.payload["content"] for o in outs}) == 1 and outs[0].payload["content"]
+    assert all(o.payload["url"] == PAGE for o in outs)
+    rows = upstream_rows(services)
+    assert sorted((r["provider"], r["cache_hit"], r["billed_units"]) for r in rows) == [
+        ("reader", 1, 0.0)] * 3 + [("tavily", 0, 1.0)]
+    assert services.reader._flights == {}
+
+
+async def test_identical_reads_are_merged_even_with_the_page_cache_off(make_services, upstream, web, slow):
+    slow({"tavily": 0.2})
+    _article(web)
+    services = make_services()
+    services.reader.cache = type(services.reader.cache)(services.db, ttl_seconds=0, max_entries=0)
+    outs: list = []
+
+    async def one() -> None:
+        outs.append(await services.reader.read(PAGE))
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(3):
+            tg.start_soon(one)
+    assert len(upstream.calls("tavily")) == 1 and sorted(o.cache_hit for o in outs) == [False, True, True]
+    await services.reader.read(PAGE)  # nothing in flight and no cache: a real read again
+    assert len(upstream.calls("tavily")) == 2
+
+
+async def test_a_failed_read_is_not_handed_to_the_readers_waiting_on_it(make_services, upstream, web, slow):
+    """The first read fails on every tier. The waiters are not handed its
+    exception: each looks again, and finds the failure remembered (every
+    provider tier was really called), so the chain is still walked only once."""
+    from app.reader.service import ReadFailed
+
+    slow(default=0.05)
+    hits = iter([None])
+
+    def page(request):
+        if next(hits, "ok") is None:
+            raise httpx2.ConnectError("refused")
+        return httpx2.Response(200, headers={"content-type": "text/html; charset=utf-8"},
+                               content=(WEB_DATA / "article.html").read_bytes())
+
+    web.site("docs.example.org")
+    web.page(PAGE, page)
+    for name, path in (("tavily", "/extract"), ("deepseek", "/v1/tools/fetch"), ("anysearch", "/v1/extract")):
+        upstream.on(name, path, httpx2.Response(500, json={}))
+    services = make_services()
+    results: list = []
+
+    async def one() -> None:
+        try:
+            results.append(await services.reader.read(PAGE))
+        except ReadFailed as exc:
+            results.append(exc)
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(3):
+            tg.start_soon(one)
+    assert services.reader._flights == {}
+    assert len(results) == 3 and all(isinstance(r, ReadFailed) for r in results)
+    assert sorted(bool(r.payload.get("cache_hit")) for r in results) == [False, True, True]
+    assert len(upstream.calls("tavily")) == 1 and len(web.requests) == 1
+
+
+async def test_a_reader_waits_only_once_when_failures_are_not_remembered(make_services, upstream, web, slow):
+    from app.reader.service import ReadFailed
+
+    slow(default=0.05)
+    web.html(PAGE, "<h1>Service Unavailable</h1>", status=503)
+    for name, path in (("tavily", "/extract"), ("deepseek", "/v1/tools/fetch"), ("anysearch", "/v1/extract")):
+        upstream.on(name, path, httpx2.Response(500, json={}))
+    services = make_services()
+    services.reader.config = dataclasses.replace(services.reader.config, failure_cache_ttl_seconds=0)
+    results: list = []
+
+    async def one() -> None:
+        try:
+            await services.reader.read(PAGE)
+        except ReadFailed as exc:
+            results.append(exc)
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(4):
+            tg.start_soon(one)
+    # The first reads; the other three wait for it once, then each reads for itself
+    # (in parallel, not queued one behind the other): 4 walks, as before the merge.
+    assert len(results) == 4 and not any(r.payload.get("cache_hit") for r in results)
+    assert len(upstream.calls("tavily")) == 4 and services.reader._flights == {}
+
+
+async def test_an_ordinary_read_does_not_wait_on_a_research_jobs_read(make_services, upstream, web, slow):
+    slow({"tavily": 0.3})
+    _article(web)
+    services = make_services()
+    order: list[str] = []
+
+    async def job_read() -> None:
+        bind_budget(JobBudget(max_calls=5, max_reads=5, max_credits=10, max_seconds=60))
+        try:
+            await services.reader.read(PAGE)
+        finally:
+            bind_budget(None)
+        order.append("job")
+
+    async def ordinary_read() -> None:
+        await anyio.sleep(0.05)  # the job's read is in flight by now
+        out = await services.reader.read(PAGE)
+        order.append("ordinary")
+        assert out.cache_hit is False  # it read for itself instead of queueing behind the job
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(job_read)
+        tg.start_soon(ordinary_read)
+    assert len(upstream.calls("tavily")) == 2 and services.reader._flights == {}

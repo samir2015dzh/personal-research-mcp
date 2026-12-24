@@ -43,7 +43,7 @@ def test_add_requires_owner_and_device(env, capsys):
 
 
 def test_usage_reports(env, capsys):
-    run(capsys, "client", "add", "dsh", "--owner", "测试员", "--device", "DSH")
+    run(capsys, "client", "add", "desk", "--owner", "测试员", "--device", "Desktop")
     code, out, _ = run(capsys, "usage", "summary", "--json")
     assert code == 0 and json.loads(out) == []
     code, out, _ = run(capsys, "usage", "summary", "--by", "client", "--period", "month", "--since", "2026-11-01")
@@ -68,7 +68,7 @@ def test_providers_status_github_configured(env, capsys, monkeypatch):
 
 
 def test_client_github_repos_grants(env, capsys):
-    code, out, err = run(capsys, "client", "add", "dsh", "--owner", "测试员", "--device", "DSH", "--github-repos", "all")
+    code, out, err = run(capsys, "client", "add", "desk", "--owner", "测试员", "--device", "Desktop", "--github-repos", "all")
     assert code == 0
     run(capsys, "client", "add", "guest", "--owner", "访客", "--device", "phone")
     code, out, _ = run(capsys, "client", "list")

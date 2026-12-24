@@ -255,7 +255,17 @@ class Database:
         """A write transaction that takes the database write lock up front
         (BEGIN IMMEDIATE), so check-then-insert sequences cannot interleave.
         Within this process, write transactions on the same file take turns on
-        a lock first (see _WRITE_LOCKS)."""
+        a lock first (see _WRITE_LOCKS).
+
+        Single-statement autocommit writes (cache.put, finish_upstream, the
+        audit trail, ...) deliberately do NOT take that lock. Routing them
+        through it was measured for 0.11.0 and rejected: a burst of 5
+        concurrent tool calls took 3.4x as long (0.8 s -> 2.7 s for 300 calls,
+        the median call 2-4 ms -> 44 ms), and with a realistic upstream delay
+        between the writes the p99 of a whole call did not improve either
+        (16 callers, 200 ms upstream: 260 ms -> 317 ms). Those writes need no
+        check-then-write atomicity; SQLite's own lock and busy_timeout order
+        them."""
         with self._write_lock, self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:

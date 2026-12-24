@@ -241,30 +241,43 @@ class GitHubClient:
         self, url: str, params: dict[str, Any], accept: str, max_bytes: int | None
     ) -> GitHubResponse:
         try:
-            async with self._pool.get().stream("GET", url, params=params, headers=self._headers(accept)) as r:
-                body = bytearray()
-                if r.status_code < 300:
-                    declared = r.headers.get("content-length")
-                    if max_bytes is not None and declared and declared.isdigit() and int(declared) > max_bytes:
-                        raise GitHubError(
-                            "GITHUB_FILE_TOO_LARGE",
-                            f"content is {int(declared)} bytes, above this server's limit of {max_bytes}",
-                            size=int(declared), limit=max_bytes,
-                        )
-                    async for chunk in r.aiter_bytes():
-                        body.extend(chunk)
-                        if max_bytes is not None and len(body) > max_bytes:
-                            raise GitHubError(
-                                "GITHUB_FILE_TOO_LARGE",
-                                f"content is larger than this server's limit of {max_bytes} bytes",
-                                limit=max_bytes,
-                            )
-                # error bodies are not read: never logged, never returned
-                return GitHubResponse(r.status_code, r.headers, bytes(body))
+            # The per-operation timeout restarts with every chunk; this bounds the whole
+            # request (connect, headers, the complete body) by the clock.
+            with anyio.fail_after(self.settings.total_timeout_seconds):
+                return await self._receive(url, params, accept, max_bytes)
         except httpx2.TimeoutException:
             raise GitHubError("GITHUB_TIMEOUT", "GitHub did not answer in time") from None
         except httpx2.HTTPError as exc:
             raise GitHubError("GITHUB_NETWORK_ERROR", f"network error talking to GitHub: {type(exc).__name__}") from None
+        except TimeoutError:
+            raise GitHubError(
+                "GITHUB_TIMEOUT",
+                f"GitHub's response was not complete within {self.settings.total_timeout_seconds:g}s",
+            ) from None
+
+    async def _receive(
+        self, url: str, params: dict[str, Any], accept: str, max_bytes: int | None
+    ) -> GitHubResponse:
+        async with self._pool.get().stream("GET", url, params=params, headers=self._headers(accept)) as r:
+            body = bytearray()
+            if r.status_code < 300:
+                declared = r.headers.get("content-length")
+                if max_bytes is not None and declared and declared.isdigit() and int(declared) > max_bytes:
+                    raise GitHubError(
+                        "GITHUB_FILE_TOO_LARGE",
+                        f"content is {int(declared)} bytes, above this server's limit of {max_bytes}",
+                        size=int(declared), limit=max_bytes,
+                    )
+                async for chunk in r.aiter_bytes():
+                    body.extend(chunk)
+                    if max_bytes is not None and len(body) > max_bytes:
+                        raise GitHubError(
+                            "GITHUB_FILE_TOO_LARGE",
+                            f"content is larger than this server's limit of {max_bytes} bytes",
+                            limit=max_bytes,
+                        )
+            # error bodies are not read: never logged, never returned
+            return GitHubResponse(r.status_code, r.headers, bytes(body))
 
     def _error(self, response: GitHubResponse, path: str) -> GitHubError:
         status = response.status

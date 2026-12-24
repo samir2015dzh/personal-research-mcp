@@ -163,7 +163,7 @@ def outbound_proxy_env(env: dict[str, str]) -> str | None:
             or parts.query or parts.fragment:
         raise ConfigError("OUTBOUND_PROXY must look like http://host:port (or empty for direct egress)")
     try:
-        parts.port
+        _ = parts.port  # reading it validates it
     except ValueError as exc:
         raise ConfigError("OUTBOUND_PROXY has an invalid port") from exc
     return raw.rstrip("/")

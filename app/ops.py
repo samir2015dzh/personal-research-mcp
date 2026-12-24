@@ -37,7 +37,6 @@ import httpx2
 
 from app.services.database import SCHEMA_VERSION
 
-
 # ---- backup / restore ----------------------------------------------------------------
 
 def sha256_file(path: Path) -> str:

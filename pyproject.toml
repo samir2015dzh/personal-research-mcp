@@ -1,6 +1,6 @@
 [project]
 name = "personal-research-mcp"
-version = "0.10.3"
+version = "0.11.0"
 description = "Shared search / web-reading / GitHub-reading MCP server for multiple AI clients (no server-side LLM)."
 requires-python = ">=3.12"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest==9.2.0",
+    "ruff==0.17.8",
 ]
 
 [tool.pytest.ini_options]
@@ -22,3 +23,14 @@ addopts = "-ra"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+# Lint gate (CI runs `ruff check .`): real mistakes, not layout. pyflakes + pycodestyle
+# errors / warnings, bugbear and import order; line length is not enforced (the admin
+# page's HTML / CSS strings and test fixtures are long on purpose).
+[tool.ruff]
+target-version = "py312"
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E501"]

@@ -38,6 +38,14 @@ SEARCH_DEPTHS = ("basic", "advanced")
 KEEPALIVE_SECONDS = 30.0
 
 
+# Wall-clock limit of one request attempt (connect, send, the whole response),
+# as a multiple of the per-operation timeout. That timeout alone is not a
+# deadline: it restarts with every chunk received, so a response that drips in
+# slowly would hold the tool call -- and its pending usage rows -- indefinitely
+# (the reason the Web Reader's own fetch has `total_timeout`).
+TOTAL_TIMEOUT_FACTOR = 2.0
+
+
 def pool_limits() -> httpx2.Limits:
     return httpx2.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=KEEPALIVE_SECONDS)
 
@@ -376,17 +384,24 @@ class BaseSearchProvider:
         last_error: ProviderError | None = None
         for attempt in range(attempts):
             started = time.monotonic()
+            per_operation = timeout or self.settings.timeout_seconds
+            total = per_operation * TOTAL_TIMEOUT_FACTOR
             try:
-                response = await self._pool.get().request(
-                    method, url, json=json_body, params=params, headers=self._headers(),
-                    timeout=timeout or self.settings.timeout_seconds,
-                )
+                with anyio.fail_after(total):
+                    response = await self._pool.get().request(
+                        method, url, json=json_body, params=params, headers=self._headers(),
+                        timeout=per_operation,
+                    )
             except httpx2.TimeoutException as exc:
                 raise ProviderError(self.name, ErrorCode.TIMEOUT, "request timed out") from exc
             except httpx2.HTTPError as exc:
                 raise ProviderError(
                     self.name, ErrorCode.NETWORK_ERROR, f"network error: {type(exc).__name__}"
                 ) from exc
+            except TimeoutError:
+                raise ProviderError(
+                    self.name, ErrorCode.TIMEOUT, f"no complete response within {total:g}s"
+                ) from None
             elapsed_ms = int((time.monotonic() - started) * 1000)
             request_id = self.request_id_from(response)
             if response.status_code >= 400:

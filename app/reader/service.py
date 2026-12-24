@@ -16,6 +16,11 @@
    and a short preview of the best weak text for diagnosis. Such a failure is
    remembered for a few minutes when every provider tier was actually called
    (`failure_cache_ttl_seconds`), so a retry does not walk the chain again.
+   Identical reads in flight at the same time (same URL and depth) are
+   merged, as identical searches are in the provider gateway: the first one
+   reads, the others wait and are answered from its page, booked as cache
+   hits. If it fails, a waiter that finds no remembered failure reads itself.
+   An ordinary call never waits on a research job's read.
 4. HTTP success, page load, extraction and completeness are reported
    separately (4.5). Providers do not report completeness: `complete` is null
    for provider tiers unless the provider marks truncation.
@@ -35,8 +40,9 @@ import httpx2
 from app.providers.base import ErrorCode, ExtractResult, ProviderError
 from app.reader import extract as ex
 from app.reader.config import ReaderConfig
-from app.reader.fetch import FetchError, Fetcher, FetchResult
+from app.reader.fetch import Fetcher, FetchError, FetchResult
 from app.reader.url_security import Resolver, SafeTarget, UrlBlocked, check_url, system_resolver
+from app.research.budget import active_budget
 from app.search.gateway import ProviderGateway
 from app.search.normalize import source_domain
 from app.services.cache import SearchCache, request_hash
@@ -101,6 +107,15 @@ class Candidate:
 
 
 @dataclass
+class _ReadFlight:
+    """One read in progress that identical reads wait for."""
+
+    done: anyio.Event
+    background: bool  # started by a research job
+    value: dict[str, Any] | None = None  # the page as stored in the cache, once it was read
+
+
+@dataclass
 class ReadOutcome:
     payload: dict[str, Any]
     providers: list[str]
@@ -136,6 +151,7 @@ class WebReader:
         self.gateway = gateway
         self.cache = cache
         self.resolver = resolver
+        self._flights: dict[str, _ReadFlight] = {}
         self.fetcher = Fetcher(
             user_agent=config.user_agent,
             timeout=config.fetch_timeout_seconds,
@@ -169,19 +185,6 @@ class WebReader:
 
         key_url = page_key_url(target)
         key = request_hash("reader", "read_url", {"url": key_url, "depth": extraction_depth})
-        cached = await anyio.to_thread.run_sync(self.cache.get, key)
-        if cached is not None:
-            await anyio.to_thread.run_sync(
-                lambda: self.gateway.usage.record_cache_hit(
-                    usage_id=usage_id, client_id=client_id, provider="reader", operation="read_url",
-                    request_hash=key, result_count=1,
-                )
-            )
-            payload = _finish(dict(cached), limit, include_metadata)
-            payload["url"] = url  # as asked now (the stored copy may differ in case or fragment)
-            payload["cache_hit"] = True
-            return ReadOutcome(payload, [], True, {})
-
         # A recent failure of the same read (same URL, depth and extractor
         # preference) after provider tiers were called: answer from memory
         # instead of walking -- and waiting for -- every tier again.
@@ -189,25 +192,90 @@ class WebReader:
         failure_key = request_hash("reader", "read_url_failed", {
             "url": key_url, "depth": extraction_depth, "preferred": preferred_extractor or "",
         })
-        if failure_ttl > 0:
-            remembered = await anyio.to_thread.run_sync(self.cache.get, failure_key)
-            if isinstance(remembered, dict) and isinstance(remembered.get("failure"), dict):
-                await anyio.to_thread.run_sync(
-                    lambda: self.gateway.usage.record_cache_hit(
-                        usage_id=usage_id, client_id=client_id, provider="reader", operation="read_url",
-                        request_hash=failure_key, result_count=0,
-                    )
-                )
-                again = dict(remembered["failure"])
-                again.update(url=url, cache_hit=True, estimated_cost={})
-                again["notes"] = [
-                    *again.get("notes", []),
-                    f"this failure is remembered from {again.get('fetched_at')}: no tier was called again; "
-                    f"the read is retried for real once it is {failure_ttl}s old (a different "
-                    "preferred_extractor is tried at once)",
-                ]
-                raise ReadFailed(again, [])
+        background = active_budget() is not None
+        waited = False
+        while True:
+            cached = await anyio.to_thread.run_sync(self.cache.get, key)
+            if cached is not None:
+                return await self._from_copy(cached, key, url, limit, include_metadata, usage_id, client_id)
+            if failure_ttl > 0:
+                await self._raise_remembered(failure_key, failure_ttl, url, usage_id, client_id)
+            # No await between this look-up and registering our own flight below:
+            # two identical reads can never both conclude that nobody is reading.
+            flight = self._flights.get(key)
+            if flight is None or (flight.background and not background) or waited:
+                break
+            # The same page is being read right now (another device, or a retry
+            # while the first call still runs): wait for it instead of walking --
+            # and paying for -- the chain a second time.
+            await flight.done.wait()
+            if flight.value is not None:
+                return await self._from_copy(flight.value, key, url, limit, include_metadata, usage_id, client_id)
+            # It failed or produced nothing to keep: look again (its failure may be
+            # remembered now), else read ourselves, as each call did before the merge.
+            # A call waits only once, so a page that keeps failing costs it at most
+            # one extra read's time, however many identical calls are queued.
+            waited = True
 
+        flight = _ReadFlight(anyio.Event(), background)
+        # An ordinary call passing a research job's flight takes its place, as in the
+        # provider gateway: later ordinary calls wait on this one, never on the job.
+        self._flights[key] = flight
+        try:
+            return await self._read_page(
+                url, target, key, failure_key, failure_ttl, limit, extraction_depth, include_metadata,
+                preferred_extractor, usage_id, client_id, flight,
+            )
+        finally:
+            if self._flights.get(key) is flight:
+                del self._flights[key]
+            flight.done.set()
+
+    async def _from_copy(
+        self, stored: dict[str, Any], key: str, url: str, limit: int, include_metadata: bool,
+        usage_id: int | None, client_id: str,
+    ) -> ReadOutcome:
+        """Answer from a stored copy of the page: the cache, or an identical read
+        that just finished. Booked as a cache hit; nothing is called or billed."""
+        await anyio.to_thread.run_sync(
+            lambda: self.gateway.usage.record_cache_hit(
+                usage_id=usage_id, client_id=client_id, provider="reader", operation="read_url",
+                request_hash=key, result_count=1,
+            )
+        )
+        payload = _finish(dict(stored), limit, include_metadata)
+        payload["url"] = url  # as asked now (the stored copy may differ in case or fragment)
+        payload["cache_hit"] = True
+        return ReadOutcome(payload, [], True, {})
+
+    async def _raise_remembered(
+        self, failure_key: str, failure_ttl: int, url: str, usage_id: int | None, client_id: str
+    ) -> None:
+        remembered = await anyio.to_thread.run_sync(self.cache.get, failure_key)
+        if not (isinstance(remembered, dict) and isinstance(remembered.get("failure"), dict)):
+            return
+        await anyio.to_thread.run_sync(
+            lambda: self.gateway.usage.record_cache_hit(
+                usage_id=usage_id, client_id=client_id, provider="reader", operation="read_url",
+                request_hash=failure_key, result_count=0,
+            )
+        )
+        again = dict(remembered["failure"])
+        again.update(url=url, cache_hit=True, estimated_cost={})
+        again["notes"] = [
+            *again.get("notes", []),
+            f"this failure is remembered from {again.get('fetched_at')}: no tier was called again; "
+            f"the read is retried for real once it is {failure_ttl}s old (a different "
+            "preferred_extractor is tried at once)",
+        ]
+        raise ReadFailed(again, [])
+
+    async def _read_page(
+        self, url: str, target: SafeTarget, key: str, failure_key: str, failure_ttl: int, limit: int,
+        extraction_depth: str, include_metadata: bool, preferred_extractor: str | None,
+        usage_id: int | None, client_id: str, flight: _ReadFlight,
+    ) -> ReadOutcome:
+        """Probe the page and walk the extraction chain (no stored copy, nobody else reading it)."""
         fetched_at = _now_iso()
         probe, probe_error = await self._probe(url, target)
         final_url = probe.final_url if probe else target.url
@@ -365,6 +433,7 @@ class WebReader:
         }
         stored = dict(payload)
         stored["content"] = winner.content[: self.config.max_content_length_cap]
+        flight.value = stored  # identical reads waiting on this one are answered from it
         await anyio.to_thread.run_sync(lambda: self.cache.put(key, "reader", final_url, stored))
         return ReadOutcome(_finish(payload, limit, include_metadata), providers, False, costs)
 

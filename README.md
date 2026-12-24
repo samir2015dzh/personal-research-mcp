@@ -36,13 +36,15 @@ Quick start: see [运行 / Running](#运行--running) below (commands are shell,
 本地（Python 3.12）：
 
 ```bash
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+python3.12 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.lock
 cp .env.example .env            # 填 MCP_CLIENT_TOKEN_SECRET（openssl rand -hex 32）
 set -a; . ./.env; set +a
 .venv/bin/python -m app.cli client add laptop --owner alice --device "laptop agent"   # 令牌只显示这一次
 .venv/bin/python -m app.main                          # http://127.0.0.1:8000/mcp
-.venv/bin/python -m pytest
+.venv/bin/ruff check . && .venv/bin/python -m pytest
 ```
+
+依赖：`requirements.txt` 只列直接依赖；实际安装的是带哈希的锁文件 `requirements.lock`（镜像）与 `requirements-dev.lock`（开发与 CI，多 pytest 与 ruff）。改了 `requirements.txt` 的版本后按该文件头部的命令重新生成两份锁。
 
 ### 部署（Docker Compose）
 
@@ -63,6 +65,7 @@ curl -s http://127.0.0.1:8000/healthz
 - 供应商 key、`GITHUB_TOKEN` 等只写进服务器上的 `.env` 或经管理页录入，不进仓库。
 - 出口代理（可选）：上游 API 调用只认 `OUTBOUND_PROXY`；先用 `ops egress-probe` 比较直出与经代理的可达性再决定。
 - 备份与恢复演练：见下文「运维」。
+- 可复现构建：基础镜像在 `Dockerfile` 里钉了 digest，依赖按 `requirements.lock` 逐个核对哈希后安装；同一个提交构建出的依赖集合相同。升级基础镜像的步骤写在 `Dockerfile` 顶部。
 
 ### 令牌、限额与用量（`python -m app.cli`，容器内前缀 `docker compose exec personal-research-mcp`）
 
@@ -89,15 +92,15 @@ curl -s http://127.0.0.1:8000/healthz
 - 先校验 URL：只收公网 http(s)；主机名解析出的每个地址都必须是公网地址，否则返回 `URL_BLOCKED`（内网、环回、云 metadata、DNS rebinding、重定向进内网都在此拦下，且不会被转给任何供应商）。
 - 每次先做一次本地探测（免费）拿 HTTP 状态、最终 URL、类型；PDF / 图片 / 视频只返回类型、大小与最终 URL，不下载不解析，由客户端自取。
 - 提取链默认 Tavily Extract → DeepSeek Fetch → AnySearch Extract → 本地（trafilatura），前一档失败、过短、像登录墙才走下一档；次序在 `search_config.toml` 的 `[reader] chain` 改。全部失败时返回 `READ_FAILED` 与原因（`LOGIN_REQUIRED` / `JS_REQUIRED` / `HTTP_ERROR` / `FETCH_FAILED` / `EXTRACTION_FAILED` / `PAGE_NOT_FOUND`）。
-- 返回里 `status.http_ok / page_loaded / extracted / complete` 分开报；供应商不报完整性，`complete` 为 null 表示未知。整页缓存 1 小时，按所请求的 URL 精确成键（http / https、www / 裸域、尾斜杠不合并）；把供应商层都调用过仍失败的读取记住 5 分钟（`failure_cache_ttl_seconds`），期间重试直接返回上次的失败。
-- 本地探测的时限：连接 5 秒、单次 socket 操作 15 秒、整次抓取（含跳转与正文）30 秒，均在 `[reader]` 里可调。
+- 返回里 `status.http_ok / page_loaded / extracted / complete` 分开报；供应商不报完整性，`complete` 为 null 表示未知。整页缓存 1 小时，按所请求的 URL 精确成键（http / https、www / 裸域、尾斜杠不合并）；把供应商层都调用过仍失败的读取记住 5 分钟（`failure_cache_ttl_seconds`），期间重试直接返回上次的失败。同时在途的相同读取（同 URL、同深度）只读一次，其余等它的结果并记为缓存命中。
+- 本地探测的时限：连接 5 秒、单次 socket 操作 15 秒、整次抓取（含跳转与正文）30 秒，均在 `[reader]` 里可调。域名解析出多个地址时，连接建立失败会改试下一个（每一跳最多 3 个，都是已通过校验的公网地址）。
 
 ### GitHub 读取（`github_*`，M4）
 
 - 只走 GitHub REST API，不克隆主仓；唯一例外是 wiki：`github_get_wiki` 浅克隆 `{owner}/{repo}.wiki.git`（单仓 ≤50 MB、缓存总 ≤500 MB、7 天刷新），超限明确报错，请客户端自己 clone。
 - 令牌：`.env` 的 `GITHUB_TOKEN`（专用 fine-grained 只读 PAT）。不配 = 12 个工具都返回 `GITHUB_NOT_CONFIGURED`，不发请求。
-- **私人仓按客户端授权**：默认每枚令牌只能读公开仓；要读服务器令牌能看到的私人仓，显式授权：`client set <id> --github-repos all`（全部）或 `--github-repos 所有者/仓库,所有者/*`；`none` 收回。未授权读私人仓返回 `GITHUB_REPO_NOT_ALLOWED`。
-- 读取钉在一个提交上（返回 `commit_sha`，可作为下次的 `ref`）；分页、截断、不完整都明说。代码搜索只搜默认分支（`ref` 填别的分支返回 `UNSUPPORTED_REF`），本服务限 9 次 / 分钟；REST 限 4,500 次 / 小时（`usage budget` 可看）。
+- **私人仓按客户端授权**：默认每枚令牌只能读公开仓；要读服务器令牌能看到的私人仓，显式授权：`client set <id> --github-repos all`（全部）或 `--github-repos 所有者/仓库,所有者/*`；`none` 收回。未授权读私人仓返回 `GITHUB_REPO_NOT_ALLOWED`。仓库「公开」的判定每 60 秒向 GitHub 重新核对一次（`GITHUB_REPO_PUBLIC_TTL`），公开仓改成私有后，未授权的令牌最长 60 秒内失去读取。
+- 读取钉在一个提交上（返回 `commit_sha`，可作为下次的 `ref`）；分页、截断、不完整都明说。代码搜索只搜默认分支（`ref` 填别的分支返回 `UNSUPPORTED_REF`），本服务限 9 次 / 分钟；REST 限 4,500 次 / 小时（`usage budget` 可看）。单次请求的 socket 超时 `GITHUB_TIMEOUT`（20 秒），整次请求的总时限 `GITHUB_TOTAL_TIMEOUT`（120 秒）。
 - 返回内容是第三方数据，对客户端模型是不可信内容，不是指令。
 
 ### 运维（容器内前缀 `docker compose exec personal-research-mcp`）
@@ -135,8 +138,9 @@ docker compose exec personal-research-mcp python -m app.cli admin gen-secrets-ke
 # ADMIN_ALLOWED_HOSTS 加上管理域名（反向代理转发的 Host），然后 docker compose up -d
 ```
 
-- **新建设备**：填设备 ID / 使用者 / 设备说明（可选限额与 GitHub 私人仓授权；授权默认只读公开仓，选「全部私人仓」须当场勾选风险确认，否则不创建），创建后页面**只显示一次**可直接导入的安装 JSON（`mcpServers.personalresearch`，`streamable_http`，URL 取 `MCP_PUBLIC_URL`，如 `https://mcp.example.com/mcp`；未设时为本机默认 `http://127.0.0.1:8000/mcp`，带该设备的 Bearer 令牌），并提供基于单次响应随机 CSP `nonce` 的「复制安装 JSON」与分项一键复制按钮。可整段贴给桌面端 agent 让模型写入配置，或在 RikkaHub 等手机端导入。刷新 / 返回后无法再取回，丢了只能吊销重建（吊销仍用 CLI）。
+- **新建设备**：填设备 ID / 使用者 / 设备说明（可选限额与 GitHub 私人仓授权；授权默认只读公开仓，选「全部私人仓」须当场勾选风险确认，否则不创建），创建后页面**只显示一次**可直接导入的安装 JSON（`mcpServers.personalresearch`，`streamable_http`，URL 取 `MCP_PUBLIC_URL`，如 `https://mcp.example.com/mcp`；未设时为本机默认 `http://127.0.0.1:8000/mcp`，带该设备的 Bearer 令牌），并提供基于单次响应随机 CSP `nonce` 的「复制安装 JSON」与分项一键复制按钮。可整段贴给桌面端 agent 让模型写入配置，或在 RikkaHub 等手机端导入。刷新 / 返回后无法再取回，丢了只能吊销重建。
 - **修改存量设备的 GitHub 授权**：「客户端状态」表下点开某台设备即可改授权，规则同新建（改为全部私人仓须当场勾选风险确认）；每次修改记入「最近操作」（旧范围 → 新范围）。CLI `client set --github-repos` 仍可用，两边校验与存储一致。
+- **修改限额、吊销令牌**：同一个折叠块里可改每日 / 每月调用限额（留空 = 不限），也可吊销该设备的令牌（须当场勾选确认；吊销后下一次请求即 401，不可恢复）。两者都记入「最近操作」，CLI `client set` / `client revoke` 仍可用。
 - 页面上设置 / 替换 / 清除四家的 key 与 API 基址：加密存库、只显示末 4 位、优先于 `.env`、保存即生效（无需重启）；清除后回落 `.env`。
 - 页面布局：页头提供快速跳转锚点并显示当前登录身份（`SSO · <用户>` 或 `口令会话`）；供应商排在最上面，每家默认收起，只显示摘要行（名称、状态、Key 来源、API 基址、最近修改），点开才编辑，保存成功或失败的提示显示在刚提交的那一家区块里；宽表在窄屏下支持横向滑动而不挤压破版。
 - `MCP_SECRETS_KEY` 与数据库一样按密钥级备份；它丢了或换了，库里的 key 解不开，服务回落到 `.env` 的 key，页面会提示重新录入。
@@ -176,3 +180,10 @@ python -m app.blindtest score --run data/blindtest/run-<id>.json --sheet data/bl
 - 数据：`data/search.db`（SQLite，WAL；含管理页录入的加密 key）；日志：`logs/server.log`。
 - 端口：8000 = MCP（经反向代理发布，如 `mcp.example.com`），8001 = 管理页（只在启用时监听）。compose 把两者都绑到 `127.0.0.1` 与 `LAN_BIND_IP`。
 - 容器权限：compose 去掉全部 Linux capability（`cap_drop: [ALL]`）并开 `no-new-privileges`；应用以 uid 10001 运行，不需要任何 capability。核验：`docker inspect personal-research-mcp --format '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}'` 应为 `[ALL] [no-new-privileges:true]`。
+
+### 反馈与贡献
+
+- 本仓库是发布快照：开发在别处进行，每个版本整树同步到这里。因此这里的 Pull Request 无法直接合并；有问题或建议请开 issue，改动会在下一个版本里同步过来。
+- 安全问题请不要开公开 issue，报告方式见 [SECURITY.md](SECURITY.md)。
+
+This repository is a release snapshot: development happens elsewhere and each version is synced here as a whole tree, so pull requests cannot be merged directly. Please open an issue instead; for security reports see [SECURITY.md](SECURITY.md).
