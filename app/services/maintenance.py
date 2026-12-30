@@ -48,6 +48,12 @@ class Maintenance:
             logger.warning("maintenance: wiki cache cleanup failed: %s", exc)
             out["wiki"] = {"error": type(exc).__name__}
         out["accounting"] = self.prune_accounting()
+        # Finished research jobs past their retention. They were only purged when
+        # a job was submitted or finished, so on a quiet server they outlived it.
+        with self.db.write() as conn:
+            out["research"] = {"removed": conn.execute(
+                "DELETE FROM research_jobs WHERE expires_at IS NOT NULL AND expires_at <= ?", (out["at"],)
+            ).rowcount}
         logger.info(
             "maintenance: cache removed=%d entries=%d bytes=%d; wiki expired=%s; accounting removed=%s",
             out["cache"]["removed"], out["cache"]["entries"], out["cache"]["bytes"],

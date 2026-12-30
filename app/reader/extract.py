@@ -40,7 +40,10 @@ _JS_WORDS = re.compile(
     r"turn on javascript|请启用\s*javascript|需要启用\s*javascript|浏览器不支持\s*javascript)",
     re.I,
 )
-_SPA_ROOT = re.compile(r"<div[^>]+id=[\"'](root|app|__next|__nuxt|svelte)[\"'][^>]*>\s*</div>", re.I)
+# [^<>], not [^>]: with [^>] every "<div" of a page that has no ">" after it is
+# scanned to the end of the document -- quadratic, 48 s for a 200 KB page, and a
+# regular expression holds the GIL, so the whole server stood still meanwhile.
+_SPA_ROOT = re.compile(r"<div[^<>]+id=[\"'](root|app|__next|__nuxt|svelte)[\"'][^<>]*>\s*</div>", re.I)
 
 
 def classify(content_type: str | None, url: str) -> str:
@@ -95,7 +98,7 @@ def decode(body: bytes, charset: str | None) -> str:
         cs = _CHARSET_ALIASES.get(cs.lower(), cs)
         try:
             return body.decode(cs)
-        except (LookupError, UnicodeDecodeError):
+        except (LookupError, ValueError):  # unknown name, or a codec that is not a text encoding at all
             continue
     try:
         return body.decode("utf-8")
@@ -242,7 +245,7 @@ def extract_text(body: bytes, charset: str | None, content_type: str | None, url
     if content_type and "json" in content_type:
         try:
             text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deep to load: keep the text as it is
             pass
     fmt = "markdown" if (content_type or "").endswith("markdown") or url.lower().endswith(".md") else "text"
     return LocalExtraction(title=None, content=text, content_format=fmt, method="raw_text")

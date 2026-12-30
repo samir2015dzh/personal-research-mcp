@@ -10,6 +10,7 @@ import asyncio
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import timedelta
 
 import anyio
@@ -409,12 +410,11 @@ def test_job_budget_first_refusal_stops_everything():
     assert b.calls == 1 and not b.reserve_read()
 
 
-def test_job_budget_deadline_and_release():
+def test_job_budget_deadline_and_check_without_claim():
     t = [0.0]
     b = JobBudget(max_calls=5, max_reads=5, max_credits=5, max_seconds=10, clock=lambda: t[0])
-    ticket = b.reserve_call("tavily", 2, "credit")
-    b.release(ticket)
-    assert (b.calls, b.credits) == (0, 0.0)
+    assert b.check_call(2, "credit") == 2.0 and (b.calls, b.credits) == (0, 0.0)  # looked, nothing claimed
+    assert b.check_call(1, "request") == 0.0
     t[0] = 11
     with pytest.raises(JobBudgetRefused) as exc:
         b.reserve_call("anysearch", 1, "request")
@@ -465,10 +465,11 @@ async def test_background_limiter_never_queues_ahead():
 # ---- lifecycle ----------------------------------------------------------------------------
 
 class GatedTransport(httpx2.AsyncBaseTransport):
-    """Holds every provider request until `open()`."""
+    """Holds every request (or those whose body contains `needle`) until `open()`."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, needle: str | None = None):
         self.inner = inner
+        self.needle = needle.encode() if needle else None
         self.gate = anyio.Event()
         self.waiting = 0
 
@@ -476,8 +477,9 @@ class GatedTransport(httpx2.AsyncBaseTransport):
         self.gate.set()
 
     async def handle_async_request(self, request):
-        self.waiting += 1
-        await self.gate.wait()
+        if self.needle is None or self.needle in request.content:
+            self.waiting += 1
+            await self.gate.wait()
         return await self.inner.handle_async_request(request)
 
 
@@ -730,26 +732,246 @@ async def test_metadata_only_result_does_not_read_content_columns(services, rese
     completed = await run(services, queries=[{"query": "lean-results", "providers": ["tavily"]}])
     assert completed["status"] == "done" and len(completed["sources"]) == 3
     job_id = completed["job_id"]
-    connect = services.db.connect
+    connection = services.db.connection
+    watched = []
 
+    def authorize(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and table == "research_sources" and column in ("content", "content_chars"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    @contextmanager
     def metadata_connection():
-        conn = connect()
+        # Each thread keeps its connection: the guard goes on for one use of it
+        # and comes off again on the same thread.
+        with connection() as conn:
+            conn.set_authorizer(authorize)
+            watched.append(conn)
+            try:
+                yield conn
+            finally:
+                conn.set_authorizer(None)
 
-        def authorize(action, table, column, *_):
-            if action == sqlite3.SQLITE_READ and table == "research_sources" and column in ("content", "content_chars"):
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-
-        conn.set_authorizer(authorize)
-        return conn
-
-    monkeypatch.setattr(services.db, "connect", metadata_connection)
+    monkeypatch.setattr(services.db, "connection", metadata_connection)
     lean = await services.research.result("c1", job_id, include_content=False)
+    assert watched
     assert lean["page"]["next_cursor"] is None
     assert len(lean["sources"]) == len(completed["sources"])
     assert all("content" not in source.get("read", {}) for source in lean["sources"])
-    monkeypatch.setattr(services.db, "connect", connect)
+    with pytest.raises(sqlite3.DatabaseError):  # the guard works: reading content is refused
+        await services.research.result("c1", job_id, include_content=True)
+    monkeypatch.setattr(services.db, "connection", connection)
     full = await services.research.result("c1", job_id, include_content=True)
     assert [source["read"]["content"] for source in full["sources"]] == [
         source["read"]["content"] for source in completed["sources"]
     ]
+
+
+# ---- 0.12.0 --------------------------------------------------------------------------------
+
+def test_only_true_duplicates_are_dropped(services):
+    """Two queries differing in time_range or max_results are different provider
+    requests; they used to be dropped as duplicates of the first, silently."""
+    _mode, plans, _limits, _options = plan(services, queries=[
+        {"query": "llm news", "time_range": "day"},
+        {"query": "llm news", "time_range": "year"},
+        {"query": "llm news", "max_results": 20},
+        {"query": "llm news", "time_range": "day", "read": "advanced", "read_top": 5},  # same search as the first
+        {"query": "llm news", "time_range": "day", "read": "none"},
+    ])
+    assert [(p.index, p.time_range, p.max_results) for p in plans] == [(0, "day", 10), (1, "year", 10), (2, None, 20)]
+    assert (plans[0].read, plans[0].read_top) == ("advanced", 5)  # the stronger read setting of the two
+
+
+def half_emoji(_request, body):
+    if body["query"] == "bad":  # valid JSON; the snippet ends in a lone UTF-16 high surrogate
+        raw = ('{"results": [{"title": "emoji cut", "url": "https://bad.example.org/p1", '
+               '"content": "great news \\ud83d", "score": 0.8}]}')
+        return httpx2.Response(200, content=raw.encode(), headers={"content-type": "application/json"})
+    return tavily_by_query(_request, body)
+
+
+async def test_half_an_emoji_in_one_answer_does_not_fail_the_job(services, upstream):
+    upstream.on_search("tavily", half_emoji)
+    out = await run(services, queries=["good1", "good2", "bad"], read="none")
+    assert out["status"] == "done" and [q["status"] for q in out["queries"]] == ["ok"] * 3
+    assert "great news \ufffd" in [s["snippet"] for s in out["sources"]]
+    assert {s["query"] for s in out["sources"]} == {"good1", "good2", "bad"}
+
+
+async def test_one_query_failing_unexpectedly_is_that_querys_error(services, upstream, monkeypatch):
+    upstream.on_search("tavily", tavily_by_query)
+    real = services.search.router.search
+
+    async def search(route, req, **kwargs):
+        if req.query == "boom":
+            raise RuntimeError("adapter bug")
+        return await real(route, req, **kwargs)
+
+    monkeypatch.setattr(services.search.router, "search", search)
+    out = await run(services, queries=["fine1", "boom", "fine2"], read="none")
+    assert out["status"] == "done" and len(out["sources"]) == 6
+    assert [q["status"] for q in out["queries"]] == ["ok", "error", "ok"]
+    assert out["queries"][1]["error"]["error"] == "INTERNAL_ERROR"
+
+
+async def test_a_call_refused_locally_does_not_use_up_the_job(make_services, upstream, monkeypatch):
+    """The job's ticket was taken before the provider's own budget was checked
+    (a thread hop). While that check ran, the ticket counted: a second call of
+    the job met "max_calls reached" and stopped the job -- with nothing sent."""
+    import time
+
+    from app.providers.base import SearchRequest
+
+    def tight(raw):  # research may use 80 % of 1 request a day = none
+        raw["providers"]["tavily"]["budgets"] = [{"metric": "requests", "window": "day", "limit": 1}]
+
+    services = make_services(mutate=tight)
+    real = services.usage.reserve_upstream
+
+    def slow_reserve(**kw):  # widen the window that exists anyway
+        if kw["provider"] == "tavily":
+            time.sleep(0.2)
+        return real(**kw)
+
+    monkeypatch.setattr(services.usage, "reserve_upstream", slow_reserve)
+    budget = JobBudget(max_calls=1, max_reads=5, max_credits=10, max_seconds=60, provider_budget_factor=0.8)
+    bind_budget(budget)
+    outcome = {}
+
+    async def call(name, delay):
+        await anyio.sleep(delay)
+        try:
+            await services.search.gateway.search(name, SearchRequest(query="pgvector"), usage_id=None, client_id="c1")
+            outcome[name] = "ok"
+        except Exception as exc:
+            outcome[name] = exc.code
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call, "tavily", 0)
+            tg.start_soon(call, "anysearch", 0.05)
+    finally:
+        bind_budget(None)
+    assert outcome == {"tavily": "BUDGET_EXHAUSTED", "anysearch": "ok"}
+    assert budget.calls == 1 and budget.stopped is None
+    assert [p for p, *_ in upstream.requests] == ["anysearch"]
+
+
+async def test_a_job_refusal_takes_its_budget_row_back(services, upstream):
+    """The provider's budget row is written first now; when the job then refuses
+    the call, the row goes -- nothing was sent, nothing may stay counted."""
+    from app.providers.base import ProviderError, SearchRequest
+
+    budget = JobBudget(max_calls=1, max_reads=5, max_credits=10, max_seconds=60)
+    bind_budget(budget)
+    try:
+        await services.search.gateway.search("tavily", SearchRequest(query="one"), usage_id=None, client_id="c1")
+        with pytest.raises(ProviderError) as e:
+            await services.search.gateway.search("tavily", SearchRequest(query="two"), usage_id=None, client_id="c1")
+    finally:
+        bind_budget(None)
+    assert e.value.code == "BUDGET_EXHAUSTED" and budget.stopped == "max_calls"
+    with services.db.connection() as conn:
+        rows = [tuple(r) for r in conn.execute("SELECT status, billed_units FROM usage_upstream")]
+    assert rows == [("ok", 1.0)] and len(upstream.requests) == 1
+
+
+async def test_retried_requests_count_as_calls_of_the_job(services, upstream):
+    """max_calls and the ledger are about requests really sent; the retry on 503
+    was made inside the adapter, where neither saw it (max_calls 2, 4 requests)."""
+    def busy(_request, _body):
+        return httpx2.Response(503, json={}, headers={"retry-after": "0"})
+
+    upstream.on_search("tavily", busy)
+    upstream.on_search("anysearch", busy)
+    out = await run(services, queries=["r1"], read="none", budget={"max_calls": 2})
+    assert len(upstream.requests) == 2 == out["budget"]["calls_used"] == out["ledger"]["calls_total"]
+    assert out["budget_limit"] == "max_calls"
+
+
+async def test_max_credits_zero_means_no_credit_billed_calls(services, upstream, research_web):
+    """It used to stop the job at the first Tavily attempt: nothing sent, quota charged."""
+    research_web("z1")
+    out = await run(services, queries=["z1"], budget={"max_credits": 0})
+    assert out["status"] == "done" and out["stop_reason"] == "completed" and out["sources"]
+    assert "tavily" not in {p for p, *_ in upstream.requests} and upstream.requests
+    assert out["budget"]["credits_used"] == 0
+    assert out["queries"][0]["providers_called"][0]["error"]["code"] == "BUDGET_EXHAUSTED"
+
+
+async def test_results_of_finished_queries_survive_a_cut_in_the_search_phase(settings, upstream, clock, web, research_web):
+    research_web("fast1", "fast2", "slowq")
+    transport = GatedTransport(upstream.transport, "slowq")
+    services = build_services(settings, search_config=make_search_config(), transport=transport, clock=clock,
+                              web_transport=web.transport, resolver=web.resolve)
+    job = await start(services, queries=["fast1", "fast2", "slowq"])
+    await wait_for(lambda: transport.waiting == 1)
+    await wait_for(lambda: len(upstream.calls("tavily", "/search")) == 2)  # fast1 / fast2 answered
+    await anyio.sleep(0.1)
+    await services.research.shutdown(grace=0.2)  # the slow call outlives the grace period
+    out = await services.research.result("c1", job)
+    assert out["status"] == "failed" and out["error"]["error"] == "SERVER_SHUTDOWN"
+    assert [(q["status"], q["result_count"]) for q in out["queries"]] == [("ok", 3), ("ok", 3), ("error", 0)]
+    assert out["queries"][2]["error"]["error"] == "INTERRUPTED"
+    assert len(out["sources"]) == 6 == out["page"]["total_sources"]  # "evidence gathered so far is kept"
+
+
+async def test_copies_read_after_a_job_stop_are_not_shared(settings, upstream, clock, web, research_web):
+    """A stopped job's reads fall to the local tier (its provider calls are
+    refused). Those copies were cached: for an hour every client got the
+    local-tier text and the job's refusals for that URL."""
+    research_web("d1")
+    webgate = GatedTransport(web.transport)  # holds the local probe of every page
+    services = build_services(settings, search_config=make_search_config(), transport=upstream.transport, clock=clock,
+                              web_transport=webgate, resolver=web.resolve)
+    job = await start(services, "alice", queries=["d1"])
+    await wait_for(lambda: webgate.waiting == 3)  # three reads started; none has asked a provider yet
+    await services.research.cancel("alice", job)
+    webgate.open()
+    await services.research.wait_idle()
+    out = await services.research.result("alice", job)
+    assert out["status"] == "cancelled"
+    assert {s["read"]["extraction"]["tier"] for s in out["sources"] if s["read"]} <= {"local"}
+    other = await services.reader.read(result_urls("d1")[0], usage_id=None, client_id="bob")
+    assert other.payload["cache_hit"] is False and other.payload["extraction"]["tier"] == "tavily"
+
+
+async def test_cancel_wins_over_a_limit_the_job_already_stopped_on(gated, research_web):
+    services, transport = gated
+    research_web("c1q", "c2q")
+    job = await start(services, queries=["c1q", "c2q"], read="none", budget={"max_calls": 1})
+    await wait_for(lambda: transport.waiting == 1)  # query 1 in flight; query 2 refused: stopped on max_calls
+    await anyio.sleep(0.05)
+    reply = await services.research.cancel("c1", job)
+    assert "status becomes cancelled" in reply["message"]
+    transport.open()
+    await services.research.wait_idle()
+    out = await services.research.status("c1", job)
+    assert (out["status"], out["stop_reason"]) == ("cancelled", "cancelled")
+
+
+async def test_live_reads_done_counts_finished_reads(settings, upstream, clock, web, research_web):
+    research_web("n1")
+    transport = GatedTransport(upstream.transport, "extract_depth")  # holds Tavily Extract only
+    services = build_services(settings, search_config=make_search_config(), transport=transport, clock=clock,
+                              web_transport=web.transport, resolver=web.resolve)
+    job = await start(services, queries=["n1"])
+    await wait_for(lambda: transport.waiting == 3)
+    live = await services.research.status("c1", job)
+    assert live["progress"]["reads_done"] == 0 and live["budget"]["reads_used"] == 3  # claimed, none finished
+    transport.open()
+    await services.research.wait_idle()
+    assert (await services.research.status("c1", job))["progress"]["reads_done"] == 3
+
+
+async def test_housekeeping_removes_expired_jobs_on_a_quiet_server(services, clock, research_web):
+    """Expired jobs were only purged when another job was submitted or finished."""
+    from app.research.engine import JobNotFound
+
+    research_web("q1")
+    out = await run(services, queries=["q1"])
+    clock.advance(days=30)
+    assert services.maintenance.run_once()["research"] == {"removed": 1}
+    with pytest.raises(JobNotFound):
+        await services.research.result("c1", out["job_id"])

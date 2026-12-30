@@ -16,7 +16,7 @@ from app.providers.base import ErrorCode, ProviderError, ProviderSettings, Searc
 from app.providers.bocha import BochaProvider
 from app.providers.deepseek import DeepSeekProvider
 from app.providers.tavily import TavilyProvider
-from tests.conftest import FakeUpstream
+from tests.conftest import FakeUpstream, fixture_json
 
 pytestmark = pytest.mark.anyio
 
@@ -173,6 +173,27 @@ async def test_anysearch_catalog_failure_means_no_tag(up):
     assert "catalog unavailable" in out.notes[0]
 
 
+async def test_anysearch_catalog_gets_one_more_try_before_the_failure_is_remembered(up, monkeypatch):
+    """The gateway's retry does not cover the catalog lookup (its failure only
+    downgrades the search). One transient 503 used to turn every vertical
+    search of that domain into a general one for a minute."""
+    monkeypatch.setattr("app.providers.base.RETRY_DELAY_SECONDS", 0)
+    answers = [httpx2.Response(503), fixture_json("anysearch_subdomains_academic.json")]
+    up.on("anysearch", "/v1/sub-domains", lambda _request, _body: answers.pop(0))
+    p = AnySearchProvider(_settings("anysearch"), transport=up.transport)
+    out = await p.search(SearchRequest("graph neural networks", vertical="academic.paper"))
+    assert up.calls("anysearch", "/v1/search")[-1]["tag"] == "academic.paper" and not out.notes
+    assert answers == []
+
+    # two failures in a row: remembered, the next search does not ask again
+    up.on("anysearch", "/v1/sub-domains", httpx2.Response(503))
+    q = AnySearchProvider(_settings("anysearch"), transport=up.transport)
+    for _ in range(2):
+        out = await q.search(SearchRequest("q", vertical="academic.paper"))
+        assert "catalog unavailable" in out.notes[0]
+    assert len(up.calls("anysearch", "/v1/sub-domains")) == 2 + 2
+
+
 async def test_anysearch_envelope_error_is_invalid_response(up):
     up.on_search("anysearch", {"code": -1, "message": "bad"})
     p = AnySearchProvider(_settings("anysearch"), transport=up.transport)
@@ -275,22 +296,22 @@ async def test_deepseek_402_is_insufficient_balance(up):
 
 # ---- shared HTTP behaviour ------------------------------------------------------
 
-async def test_retry_once_on_503_then_success(up, monkeypatch):
-    seen = []
-
-    def flaky(request, body):
-        seen.append(1)
-        return httpx2.Response(503) if len(seen) == 1 else httpx2.Response(200, json={"results": []})
-
-    up.on_search("deepseek", flaky)
-    sleeps = []
-
-    async def fake_sleep(s):
-        sleeps.append(s)
-
-    monkeypatch.setattr("app.providers.base.anyio.sleep", fake_sleep)
-    out = await _ds(up).search(SearchRequest("q"))
-    assert out.results == [] and len(seen) == 2 and sleeps == [0.5]
+async def test_one_attempt_per_call_and_the_error_says_when_to_retry(up):
+    """The adapter no longer retries by itself (the gateway does, metered): a
+    retryable status is one request and an error carrying the delay."""
+    up.on_search("deepseek", httpx2.Response(503))
+    with pytest.raises(ProviderError) as e:
+        await _ds(up).search(SearchRequest("q"))
+    assert len(up.requests) == 1 and e.value.retry_after == 0.5 and not e.value.maybe_billed
+    up.on_search("deepseek", httpx2.Response(429, headers={"Retry-After": "2"}))
+    with pytest.raises(ProviderError) as e:
+        await _ds(up).search(SearchRequest("q"))
+    assert e.value.retry_after == 2.0
+    for status in (400, 401, 500):
+        up.on_search("deepseek", httpx2.Response(status))
+        with pytest.raises(ProviderError) as e:
+            await _ds(up).search(SearchRequest("q"))
+        assert e.value.retry_after is None
 
 
 async def test_long_retry_after_fails_fast(up):
@@ -298,6 +319,7 @@ async def test_long_retry_after_fails_fast(up):
     with pytest.raises(ProviderError) as e:
         await _ds(up).search(SearchRequest("q"))
     assert e.value.code == ErrorCode.RATE_LIMITED and len(up.requests) == 1
+    assert e.value.retry_after is None
 
 
 async def test_timeout_and_network_errors(up):
@@ -421,4 +443,34 @@ async def test_a_provider_request_has_a_wall_clock_limit():
     with pytest.raises(base.ProviderError) as e:
         await provider.search(base.SearchRequest("python"))
     assert e.value.code == base.ErrorCode.TIMEOUT and "0.1s" in e.value.message
+    assert e.value.maybe_billed
     assert time.monotonic() - started < 5 and transport.requests == 1
+
+
+# ---- 0.12.0 ------------------------------------------------------------------------
+
+async def test_half_an_emoji_in_a_provider_answer_is_replaced(up):
+    """`"\\ud83d"` is valid JSON but cannot be written as UTF-8; it used to fail
+    the paid call at the cache write (and a whole research job with it)."""
+    raw = ('{"results": [{"title": "cut \\ud83d", "url": "https://example.org/p", '
+           '"content": "great news \\ud83d", "score": 0.8}]}')
+    up.on_search("tavily", httpx2.Response(200, content=raw.encode(), headers={"content-type": "application/json"}))
+    out = await TavilyProvider(_settings("tavily"), transport=up.transport).search(SearchRequest("q"))
+    [item] = out.results
+    assert item.snippet == "great news \ufffd" and item.title == "cut \ufffd"
+    item.snippet.encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("failure", "maybe_billed"),
+    [(httpx2.ReadTimeout("x"), True), (httpx2.RemoteProtocolError("x"), True), (httpx2.ReadError("x"), True),
+     (httpx2.ConnectTimeout("x"), False), (httpx2.ConnectError("x"), False), (httpx2.PoolTimeout("x"), False)],
+)
+async def test_errors_say_whether_the_request_reached_the_provider(up, failure, maybe_billed):
+    def fail(_request, _body):
+        raise failure
+
+    up.on_search("tavily", fail)
+    with pytest.raises(ProviderError) as e:
+        await TavilyProvider(_settings("tavily"), transport=up.transport).search(SearchRequest("q"))
+    assert e.value.maybe_billed is maybe_billed and e.value.retry_after is None

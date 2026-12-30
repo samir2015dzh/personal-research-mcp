@@ -79,6 +79,8 @@ class RateLimiter:
         self.max_wait = max_wait
         self.clock = clock
         self.next_free = 0.0
+        self._queued: list[float] = []  # slots of callers still waiting for theirs
+        self._last_used = float("-inf")  # latest slot that was (or is being) used
 
     def reserve(self) -> float:
         """Claim the next slot; return seconds to wait. No await inside, so this is
@@ -91,12 +93,28 @@ class RateLimiter:
                 self.provider, ErrorCode.RATE_LIMITED, f"local QPS limit for {self.provider} saturated"
             )
         self.next_free = slot + self.interval
+        if wait <= 0:
+            self._last_used = slot
         return wait
 
     async def acquire(self) -> None:
         wait = self.reserve()
-        if wait > 0:
+        if wait <= 0:
+            return
+        slot = self.next_free - self.interval
+        self._queued.append(slot)
+        try:
             await anyio.sleep(wait)
+        except anyio.get_cancelled_exc_class():
+            # The slot is not going to be used. If it was the last one queued, the
+            # queue now ends earlier: without this, a burst of callers that all
+            # went away left the limiter "saturated" for seconds with nothing in
+            # flight (and the router paying for fallbacks).
+            self._queued.remove(slot)
+            self.next_free = min(self.next_free, max(self._queued, default=self._last_used) + self.interval)
+            raise
+        self._queued.remove(slot)
+        self._last_used = max(self._last_used, slot)
 
     async def acquire_background(self, max_wait: float) -> None:
         """Low-priority slot for research jobs: never queues ahead of anyone.
@@ -108,6 +126,7 @@ class RateLimiter:
             now = self.clock()
             if self.next_free <= now:
                 self.next_free = now + self.interval
+                self._last_used = now
                 return
             if now >= deadline:
                 raise ProviderError(
@@ -222,7 +241,10 @@ class ProviderGateway:
                     "raw_count": result.raw_count,
                 }
                 flight.value = value
-                await anyio.to_thread.run_sync(lambda: self.cache.put(key, name, request.query, value))
+                try:
+                    await anyio.to_thread.run_sync(lambda: self.cache.put(key, name, request.query, value))
+                except Exception:  # the answer is paid for: a cache that cannot store it must not lose it
+                    logger.exception("cache: could not store the result of a %s search", name)
         finally:
             if self._flights.get(key) is flight:
                 del self._flights[key]
@@ -293,7 +315,29 @@ class ProviderGateway:
         )
         return GatewayExtract(result, latency_ms, billed, cost, cfg.billing.currency)
 
-    async def _metered(
+    async def _metered(self, name: str, *args: Any, **kwargs: Any) -> tuple[Any, int, float, float | None]:
+        """One provider call, retried when the provider says it is worth it (429 /
+        502 / 503 / 504 with no or a short Retry-After; `retries` extra attempts).
+        Each attempt is metered on its own: a QPS slot, a budget row, a call of
+        the research job's budget. (The retry used to live inside the adapter,
+        where it was invisible to all three.)"""
+        attempts = 1 + max(0, self.providers[name].settings.retries)
+        answered: ProviderError | None = None
+        for attempt in range(attempts):
+            try:
+                return await self._metered_once(name, *args, **kwargs)
+            except ProviderError as exc:
+                if answered is not None and exc.http_status is None and exc.code in (
+                    ErrorCode.BUDGET_EXHAUSTED, ErrorCode.RATE_LIMITED
+                ):
+                    raise answered from None  # the retry was not sent: what the provider said stands
+                if exc.retry_after is None or attempt + 1 >= attempts:
+                    raise
+                answered = exc
+                await anyio.sleep(exc.retry_after)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _metered_once(
         self,
         name: str,
         operation: str,
@@ -310,17 +354,17 @@ class ProviderGateway:
     ) -> tuple[Any, int, float, float | None]:
         cfg = self.configs[name]
         job = active_budget()
+        if job is not None:
+            try:
+                job.check_call(units, cfg.billing.unit)  # refused before anything is queued or booked
+            except JobBudgetRefused as exc:
+                raise ProviderError(name, ErrorCode.BUDGET_EXHAUSTED, exc.message) from None
         if limiter is not None:
             if job is None:
                 await limiter.acquire()
             else:
                 await limiter.acquire_background(job.background_max_wait)
         ticket = None
-        if job is not None:
-            try:
-                ticket = job.reserve_call(name, units, cfg.billing.unit)
-            except JobBudgetRefused as exc:
-                raise ProviderError(name, ErrorCode.BUDGET_EXHAUSTED, exc.message) from None
         factor = job.provider_budget_factor if job is not None else 1.0
         try:
             upstream_id = await anyio.to_thread.run_sync(
@@ -338,8 +382,6 @@ class ProviderGateway:
                 )
             )
         except BudgetExhausted as exc:
-            if job is not None and ticket is not None:
-                job.release(ticket)
             logger.warning("provider budget exhausted: %s", exc)
             share = (
                 f"; research jobs may use only {factor:.0%} of it, the rest is kept for ordinary tools"
@@ -348,19 +390,37 @@ class ProviderGateway:
             raise ProviderError(
                 name, ErrorCode.BUDGET_EXHAUSTED, f"internal budget for {name} is used up ({exc.budget}){share}"
             ) from exc
+        if job is not None:
+            # The job's ticket is claimed only now, with nothing awaited before the
+            # call: a ticket held across the provider-budget check above counted
+            # against the job while that check was still deciding, and a call that
+            # was then refused locally could stop the whole job at "max_calls
+            # reached" with nothing sent. (It can still be refused here when two
+            # calls of the job passed check_call together; the row then goes.)
+            try:
+                ticket = job.reserve_call(name, units, cfg.billing.unit)
+            except JobBudgetRefused as exc:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(self.usage.discard_upstream, upstream_id)
+                raise ProviderError(name, ErrorCode.BUDGET_EXHAUSTED, exc.message) from None
 
         call_started = time.monotonic()
         try:
             result = await call()
         except ProviderError as exc:
+            # No answer after the request went out (read timeout, connection lost):
+            # whether the provider billed it is unknown, so -- as for a cancelled
+            # call below -- the reservation stays booked. Budgets never under-count.
+            kept = units if exc.maybe_billed else 0.0
             if job is not None and ticket is not None:
-                job.settle(ticket, 0.0, cfg.billing.unit)
+                job.settle(ticket, kept, cfg.billing.unit)
             await self._finish(
                 upstream_id,
                 UpstreamOutcome(
                     status=UP_ERROR,
                     http_status=exc.http_status,
                     error_code=exc.code,
+                    billed_units=kept,
                     latency_ms=int((time.monotonic() - call_started) * 1000),
                 ),
             )
@@ -381,12 +441,11 @@ class ProviderGateway:
             # under-count) and the row is closed instead of staying pending.
             if job is not None and ticket is not None:
                 job.settle(ticket, units, cfg.billing.unit)
-            with anyio.CancelScope(shield=True):
-                await self._finish(
-                    upstream_id,
-                    UpstreamOutcome(status=UP_CANCELLED, error_code="CANCELLED", billed_units=units,
-                                    latency_ms=int((time.monotonic() - call_started) * 1000)),
-                )
+            await self._finish(
+                upstream_id,
+                UpstreamOutcome(status=UP_CANCELLED, error_code="CANCELLED", billed_units=units,
+                                latency_ms=int((time.monotonic() - call_started) * 1000)),
+            )
             raise
 
         latency_ms = int((time.monotonic() - call_started) * 1000)
@@ -410,4 +469,8 @@ class ProviderGateway:
         return result, latency_ms, billed, cost
 
     async def _finish(self, upstream_id: int, outcome: UpstreamOutcome) -> None:
-        await anyio.to_thread.run_sync(lambda: self.usage.finish_upstream(upstream_id, outcome))
+        # Shielded on every path: a caller that goes away in the very turn the
+        # provider answers must not leave the row pending (to_thread.run_sync
+        # starts with a checkpoint, so the UPDATE never ran).
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(lambda: self.usage.finish_upstream(upstream_id, outcome))

@@ -110,3 +110,23 @@ def test_merge_orders_by_local_score_and_truncates():
     merged = merge(primary, secondary, SearchRequest("python asyncio", max_results=2), CFG)
     assert [m.url for m in merged] == ["https://docs.python.org/x", "https://a.com/x"]
     assert merged[0].metadata["local_score"] == 1.25 and merged[0].score is None
+
+
+# ---- 0.12.0 ------------------------------------------------------------------------
+
+def test_dates_outside_what_utc_can_hold_are_no_date():
+    """A backend's "no date" (year 1 in a zone east of UTC) raised OverflowError,
+    which failed the whole provider call after it had been paid for."""
+    assert to_utc_iso("0001-01-01T00:00:00+08:00") is None
+    assert to_utc_iso("9999-12-31T23:59:59-05:00") is None
+    assert to_utc_iso("0001-01-01T00:00:00Z") == "0001-01-01T00:00:00Z"
+
+
+def test_query_strings_that_are_not_utf8_stay_distinct():
+    """GBK-encoded query values all decoded to the same replacement characters,
+    so different pages were dropped as duplicates of one another."""
+    a = "https://bbs.example.cn/search?kw=%D6%D0%CE%C4"
+    b = "https://bbs.example.cn/search?kw=%B2%E2%CA%D4"
+    assert normalize_url(a) != normalize_url(b)
+    assert normalize_url(a) == normalize_url(a + "&utm_source=x")
+    assert normalize_url("https://example.com/?q=%E4%B8%AD%E6%96%87") == normalize_url("https://example.com/?q=中文")

@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 # (version, description, SQL). Append only.
 MIGRATIONS: list[tuple[int, str, str]] = [
@@ -224,19 +226,79 @@ _WRITE_LOCKS: dict[str, threading.RLock] = {}
 _WRITE_LOCKS_GUARD = threading.Lock()
 
 
+def _broken(conn: sqlite3.Connection) -> bool:
+    """True when the connection cannot be used any more (so it is not pooled again)."""
+    try:
+        conn.execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        return True
+    return False
+
+
 def _write_lock(path: Path) -> threading.RLock:
     key = str(path.resolve())
     with _WRITE_LOCKS_GUARD:
         return _WRITE_LOCKS.setdefault(key, threading.RLock())
 
 
+POOL_IDLE_MAX = 16  # idle connections kept; more than that are closed when handed back
+
+
+class _Connection(sqlite3.Connection):
+    """Knows the cursors of its execute() calls that are still alive, so the
+    pool can finish them when the connection changes hands. A SELECT that was
+    not read to its end keeps its read snapshot; the next caller's write on
+    that connection then fails with SQLITE_BUSY_SNAPSHOT, or, when the cursor
+    is freed by its old thread at that very moment, is lost without an error
+    (both measured). Costs about half a microsecond per statement."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._live: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+
+    def execute(self, *args: Any) -> sqlite3.Cursor:
+        cursor = super().execute(*args)
+        self._live.add(cursor)
+        return cursor
+
+    def finish(self) -> None:
+        for cursor in list(self._live):
+            cursor.close()
+
+
 class Database:
+    """One SQLite file and a small pool of connections to it.
+
+    Opening a connection per operation looked harmless but was the largest
+    single cost of a tool call: whenever the last connection to a WAL database
+    closes, SQLite checkpoints the whole WAL into the database file and fsyncs
+    both -- on every operation, since each one opened and closed its own.
+    Measured for 0.12.0 (5 database steps of a cached search): 4.9 ms with a
+    connection per operation, 0.44 ms with connections that stay open.
+
+    A pool and not one connection per thread: worker threads come and go, and a
+    connection left behind by a finished thread is only closed when the garbage
+    collector gets to it (measured: about 60 file descriptors still open after
+    1,000 short-lived threads). Here every connection is either idle in the
+    pool or in the hands of exactly one caller, and close() closes them all.
+    The pool is last-in first-out, so a quiet server works on one connection
+    and its warm statement cache; as long as one connection stays open the WAL
+    is checkpointed when it has grown (SQLite's auto-checkpoint), not after
+    every operation."""
+
     def __init__(self, path: Path):
         self.path = Path(path)
         self._write_lock = _write_lock(self.path)
+        self._idle: list[_Connection] = []
+        self._pool_lock = threading.Lock()
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+    def connect(self) -> _Connection:
+        """A new connection the caller owns (and must close)."""
+        # check_same_thread=False: a pooled connection is used by one caller at a
+        # time, but not always from the same thread.
+        conn = sqlite3.connect(
+            self.path, timeout=10, isolation_level=None, check_same_thread=False, factory=_Connection
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
@@ -244,10 +306,61 @@ class Database:
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self.connect()
+        """A connection (autocommit) for the length of the block. It goes back to
+        the pool afterwards and the next caller may be another thread: fetch
+        every row you need before leaving the block. A cursor still open at
+        that point is closed (as it was when every block closed its connection)."""
+        with self._pool_lock:
+            conn = self._idle.pop() if self._idle else None
+        if conn is None:
+            conn = self.connect()
+        keep = True
         try:
             yield conn
+        except sqlite3.Error:
+            keep = not _broken(conn)
+            raise
         finally:
+            try:
+                conn.finish()
+                if keep and conn.in_transaction:  # a caller's own BEGIN that an exception cut short
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                keep = False
+            if keep:
+                with self._pool_lock:
+                    if len(self._idle) < POOL_IDLE_MAX:
+                        self._idle.append(conn)
+                        conn = None
+            if conn is not None:
+                conn.close()
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        """A connection for autocommit write statements (one INSERT / UPDATE /
+        DELETE, each its own transaction), taking turns on the same process
+        lock as transaction(). A write that skips the lock meets the current
+        writer inside SQLite and waits in the busy handler's sleeps. Reads
+        keep using connection(): in WAL mode they never wait for a writer.
+
+        Measured for 0.12.0 with connections that stay open (end to end, 16
+        concurrent callers, two runs each): same throughput, median about 10%
+        higher, p99 of a cached search 260-380 ms -> 150-170 ms and of an
+        uncached one 640-800 ms -> 255-265 ms. (0.11.0 measured the opposite
+        and left these writes outside the lock; that measurement was dominated
+        by the cost of a connection per operation, which is gone.)"""
+        with self._write_lock, self.connection() as conn:
+            yield conn
+
+    def close(self) -> None:
+        """Close the idle connections (one still in a caller's hands goes back
+        to the pool when the caller is done). When the last connection to the
+        file closes, SQLite folds the WAL back into the database file: after a
+        clean stop the file alone is complete. The database is usable again
+        afterwards; this is for shutdown and for tools that move the file."""
+        with self._pool_lock:
+            idle, self._idle = self._idle, []
+        for conn in idle:
             conn.close()
 
     @contextmanager
@@ -257,15 +370,7 @@ class Database:
         Within this process, write transactions on the same file take turns on
         a lock first (see _WRITE_LOCKS).
 
-        Single-statement autocommit writes (cache.put, finish_upstream, the
-        audit trail, ...) deliberately do NOT take that lock. Routing them
-        through it was measured for 0.11.0 and rejected: a burst of 5
-        concurrent tool calls took 3.4x as long (0.8 s -> 2.7 s for 300 calls,
-        the median call 2-4 ms -> 44 ms), and with a realistic upstream delay
-        between the writes the p99 of a whole call did not improve either
-        (16 callers, 200 ms upstream: 260 ms -> 317 ms). Those writes need no
-        check-then-write atomicity; SQLite's own lock and busy_timeout order
-        them."""
+        Single-statement writes take the same lock through write()."""
         with self._write_lock, self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:

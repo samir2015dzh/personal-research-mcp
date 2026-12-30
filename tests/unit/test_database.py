@@ -106,3 +106,145 @@ def test_v6_to_v7_cache_size_backfill(tmp_path):
         plan = " ".join(r[-1] for r in c.execute(
             "EXPLAIN QUERY PLAN SELECT cache_key, size_bytes FROM search_cache ORDER BY created_at"))
         assert "COVERING INDEX idx_search_cache_size" in plan
+
+
+# ---- 0.12.0: connections stay open, in a pool ------------------------------------------
+
+@pytest.fixture
+def db(db):
+    with db.write() as conn:
+        conn.execute("CREATE TABLE scratch (x)")
+    return db
+
+
+def _counting(db, monkeypatch):
+    opened = []
+    connect = db.connect
+
+    def counted():
+        conn = connect()
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(db, "connect", counted)
+    return opened
+
+
+def test_connections_are_reused_whichever_thread_asks(db, monkeypatch):
+    """A connection per operation made SQLite checkpoint and fsync the WAL after
+    every one (the last connection closing does that)."""
+    import threading
+
+    opened = _counting(db, monkeypatch)
+
+    def work():
+        with db.connection() as conn:
+            conn.execute("SELECT 1").fetchone()
+        with db.write() as conn:
+            conn.execute("INSERT INTO scratch VALUES (1)")
+
+    for _ in range(50):  # worker threads come and go; their connections must not pile up
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+    assert len(opened) <= 1 and len(db._idle) == 1
+    assert db.path.with_name(db.path.name + "-wal").exists()  # still open: no checkpoint per operation
+
+
+def test_pool_grows_with_concurrent_use_and_keeps_a_bounded_number(db, monkeypatch):
+    from contextlib import ExitStack
+
+    from app.services import database
+
+    monkeypatch.setattr(database, "POOL_IDLE_MAX", 3)
+    with ExitStack() as stack:
+        held = [stack.enter_context(db.connection()) for _ in range(6)]
+        assert len({id(c) for c in held}) == 6  # one caller per connection at a time
+    assert len(db._idle) == 3  # the rest were closed when handed back
+    with pytest.raises(sqlite3.ProgrammingError):
+        held[0].execute("SELECT 1")  # handed back last, when the pool was full: closed
+
+
+def test_close_closes_everything_and_folds_the_wal_back(db):
+    with db.write() as conn:
+        conn.execute("INSERT INTO scratch VALUES (1)")
+    wal = db.path.with_name(db.path.name + "-wal")
+    assert wal.exists() and wal.stat().st_size > 0
+    db.close()
+    assert not db._idle and not wal.exists()  # the database file alone is complete after a clean stop
+    with db.connection() as conn:  # and usable again
+        assert conn.execute("SELECT COUNT(*) FROM scratch").fetchone()[0] == 1
+
+
+def test_a_begin_cut_short_is_rolled_back_before_the_connection_is_reused(db):
+    with pytest.raises(RuntimeError), db.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO scratch VALUES (1)")
+        raise RuntimeError("caller failed")
+    with db.connection() as again:
+        assert again is conn and not again.in_transaction
+        assert again.execute("SELECT COUNT(*) FROM scratch").fetchone()[0] == 0
+
+
+def test_a_failed_statement_does_not_cost_the_connection_but_a_dead_one_is_dropped(db):
+    with pytest.raises(sqlite3.OperationalError), db.connection() as conn:
+        conn.execute("SELECT * FROM no_such_table")
+    with pytest.raises(sqlite3.ProgrammingError), db.connection() as same:
+        assert same is conn
+        same.close()
+        same.execute("SELECT 1")
+    assert not db._idle
+    assert db.ping()
+
+
+def test_single_writes_wait_their_turn_behind_a_transaction(db):
+    """write() takes the process write lock: it queues behind a running
+    transaction instead of meeting it inside SQLite's busy handler."""
+    import threading
+    import time
+
+    order = []
+    inside = threading.Event()
+
+    def long_transaction():
+        with db.transaction() as conn:
+            conn.execute("INSERT INTO scratch VALUES (1)")
+            inside.set()
+            time.sleep(0.3)
+            order.append("transaction")
+
+    t = threading.Thread(target=long_transaction)
+    t.start()
+    inside.wait(5)
+    with db.write() as conn:
+        conn.execute("INSERT INTO scratch VALUES (1)")
+        order.append("write")
+    t.join()
+    assert order == ["transaction", "write"]
+
+
+def test_a_cursor_left_half_read_is_finished_when_its_connection_goes_back(db):
+    """A SELECT that is not read to its end keeps a read snapshot. If the
+    connection went back to the pool like that, the next caller's write on it
+    failed (SQLITE_BUSY_SNAPSHOT) as soon as anyone else had written in
+    between, or was silently lost when the cursor was freed at that moment."""
+    with db.write() as conn:
+        for n in range(10):
+            conn.execute("INSERT INTO scratch VALUES (?)", (n,))
+    with db.connection() as conn:
+        cursor = conn.execute("SELECT x FROM scratch ORDER BY x")
+        assert next(cursor)[0] == 0  # the caller walks away with rows still to come
+    other = db.connect()  # somebody else commits: the snapshot above is now stale
+    other.execute("INSERT INTO scratch VALUES (99)")
+    other.close()
+
+    with db.transaction() as conn:  # the same pooled connection
+        conn.execute("UPDATE scratch SET x = x + 100 WHERE x = 0")
+    with db.write() as conn:
+        conn.execute("UPDATE scratch SET x = x + 100 WHERE x = 1")
+    with db.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM scratch WHERE x IN (100, 101)").fetchone()[0] == 2
+    # as when every block closed its own connection, the cursor is of no use afterwards
+    with pytest.raises(sqlite3.ProgrammingError):
+        next(cursor)
+    assert len(db._idle) == 1

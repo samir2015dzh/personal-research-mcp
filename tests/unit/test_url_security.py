@@ -134,3 +134,14 @@ async def test_ipv6_literal_host_header_and_page_identity(scheme, port, suffix):
 
     fetcher = Fetcher(user_agent="review-fixture", transport=httpx2.MockTransport(handler), resolver=resolver({}))
     assert (await fetcher.fetch(url, first=target)).body == b"synthetic IPv6 page"
+
+
+# ---- 0.12.0 --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("url", ["https://docs.example.org/a\x7fb", "https://docs.example.org/a\x1fb",
+                                 "https://docs.example.org/a\tb", "https://docs.example.org/a\x00b"])
+def test_control_characters_are_refused_del_included(url):
+    """DEL (0x7f) passed this check and crashed the HTTP client: INTERNAL_ERROR."""
+    with pytest.raises(UrlBlocked) as e:
+        parse_url(url)
+    assert e.value.reason == "INVALID_URL"

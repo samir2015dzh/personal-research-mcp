@@ -634,3 +634,120 @@ def test_pinned_url_refuses_an_address_that_was_not_validated():
     assert t.pinned_url("93.184.216.35") == "https://93.184.216.35/x"
     with pytest.raises(ValueError):
         t.pinned_url("10.0.0.1")
+
+
+# ---- 0.12.0 --------------------------------------------------------------------------------
+
+async def test_a_page_built_to_stall_the_spa_check_does_not(make_services, web):
+    """`<div[^>]+id=...` scanned to the end of the document from every "<div"
+    that has no ">" after it: quadratic (48 s for 200 KB), with the GIL held, so
+    nothing else in the server ran. 40,000 of them now take milliseconds."""
+    import time
+
+    services = make_services(mutate=local_only)
+    bomb = ("<html><head><title>t</title></head><body><!-- " + "<div " * 40_000 + " --></body></html>").encode()
+    web.page("https://docs.example.org/bomb", httpx2.Response(200, headers={"content-type": "text/html"}, content=bomb))
+    started = time.perf_counter()
+    with pytest.raises(ReadFailed):
+        await services.reader.read("https://docs.example.org/bomb")
+    assert time.perf_counter() - started < 5  # was about 45 s
+
+
+def test_spa_root_is_still_recognised():
+    from app.reader.extract import _SPA_ROOT
+
+    for html in ('<div id="root"></div>', "<DIV class='x' id='app' data-x=1>\n </div>", '<div data-a="1" id="__next"></div>'):
+        assert _SPA_ROOT.search("<body>" + html + "</body>")
+    assert not _SPA_ROOT.search('<div id="root">text</div>') and not _SPA_ROOT.search('<div><p id="root"></p></div>')
+
+
+@pytest.mark.parametrize(("content_type", "body"), [
+    ("text/html; charset=undefined", "<html><head><title>t</title></head><body><p>" + "hello world. " * 40 + "</p></body></html>"),
+    ("text/html", '<html><head><meta charset="undefined"><title>t</title></head><body><p>' + "hello world. " * 40 + "</p></body></html>"),
+    ("text/plain; charset=punycode", "hello world " * 40),
+    ("application/json", "[" * 100_000),
+])
+async def test_what_a_page_declares_cannot_crash_the_local_tier(make_services, web, content_type, body):
+    """A charset label that is a Python codec but no text encoding, or JSON
+    nested too deep to load, raised through the whole call: INTERNAL_ERROR."""
+    services = make_services(mutate=local_only)
+    web.page("https://docs.example.org/p", httpx2.Response(200, headers={"content-type": content_type}, content=body.encode()))
+    out = (await services.reader.read("https://docs.example.org/p")).payload
+    assert out["extraction"]["tier"] == "local" and out["content"]
+
+
+async def test_a_local_tier_that_raises_is_a_failed_tier(make_services, web, upstream, monkeypatch):
+    """Backstop for the parsers: the page decides what they are fed. Their
+    exception used to end the call after the provider tiers had been paid for,
+    and -- never remembered -- again on every retry."""
+    from app.reader import extract
+
+    def boom(*_a, **_k):
+        raise RuntimeError("parser bug")
+
+    monkeypatch.setattr(extract, "extract_html", boom)
+    services = make_services()
+    article(web)
+    upstream.on("tavily", "/extract", {"results": [{"url": URL, "raw_content": "x"}], "failed_results": []})
+    upstream.on("deepseek", "/v1/tools/fetch", httpx2.Response(500, json={}))
+    upstream.on("anysearch", "/v1/extract", httpx2.Response(500, json={}))
+    for _ in range(2):
+        with pytest.raises(ReadFailed) as e:
+            await services.reader.read(URL)
+    local = [a for a in e.value.payload["attempts"] if a["tier"] == "local"]
+    assert local == [{"tier": "local", "status": "error", "error": {"code": "EXTRACTION_ERROR"}}]
+    assert e.value.payload["cache_hit"] is True  # remembered: the second call paid for nothing
+    assert len(upstream.requests) == 3
+
+
+async def test_html_without_a_content_type_is_extracted_as_html(make_services, web):
+    services = make_services(mutate=local_only)
+    html = (b"\n<!DOCTYPE html><html><head><title>Hello</title><script>var a=1;</script></head><body><nav>menu</nav>"
+            b"<article><h1>Hello</h1><p>" + b"Real text of the article. " * 30 + b"</p></article></body></html>")
+    web.page("https://docs.example.org/noct", httpx2.Response(200, content=html))  # no Content-Type at all
+    out = (await services.reader.read("https://docs.example.org/noct")).payload
+    assert out["content_type"] == "text/html" and out["title"] == "Hello"
+    assert "<script>" not in out["content"] and "Real text of the article." in out["content"]
+    web.page("https://docs.example.org/plain", httpx2.Response(200, content=b"just some plain text. " * 30))
+    assert (await services.reader.read("https://docs.example.org/plain")).payload["content_type"] == "text/plain"
+
+
+async def test_local_extractions_have_their_own_few_threads(services):
+    """Parsing has no deadline; pages built to be slow must not be able to take
+    every worker thread (authentication and the database run on the same pool)."""
+    assert services.reader._extracting.total_tokens == 4
+
+
+async def test_a_provider_answered_read_does_not_wait_for_an_extraction_slot(services, upstream, web, monkeypatch):
+    """The page metadata taken from the probe is a bonus. When the extraction
+    slots were all busy with other pages, a read a provider tier had already
+    answered waited for one."""
+    import threading
+
+    import anyio
+
+    import app.reader.extract as ex
+
+    html = (WEB_DATA / "article.html").read_text(encoding="utf-8")
+    for n in range(4):
+        web.html(f"https://slow{n}.example.org/p", html)
+    web.html("https://docs.example.org/fast", html)
+    release, real = threading.Event(), ex.extract_html
+
+    def slow_extract(body, charset, url):
+        if "slow" in url:
+            release.wait(20)
+        return real(body, charset, url)
+
+    monkeypatch.setattr(ex, "extract_html", slow_extract)
+    async with anyio.create_task_group() as tg:
+        for n in range(4):
+            tg.start_soon(lambda n=n: services.reader.read(f"https://slow{n}.example.org/p", preferred_extractor="local"))
+        while services.reader._extracting.available_tokens:
+            await anyio.sleep(0.01)
+        try:
+            with anyio.fail_after(5):
+                out = await services.reader.read("https://docs.example.org/fast")
+        finally:
+            release.set()
+    assert out.payload["extraction"]["tier"] == "tavily" and out.payload["content"]

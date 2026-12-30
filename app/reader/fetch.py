@@ -176,7 +176,10 @@ class Fetcher:
         addresses = target.addresses[:MAX_ADDRESS_ATTEMPTS]
         for attempt, ip in enumerate(addresses, start=1):
             last = attempt == len(addresses)
-            request = client.build_request("GET", target.pinned_url(ip), headers=headers, extensions=extensions)
+            try:
+                request = client.build_request("GET", target.pinned_url(ip), headers=headers, extensions=extensions)
+            except httpx2.InvalidURL as exc:  # backstop: parse_url should have refused it
+                raise UrlBlocked("INVALID_URL", "url is not valid") from exc
             try:
                 return await client.send(request, stream=True)
             except httpx2.ConnectTimeout:
@@ -218,7 +221,10 @@ class Fetcher:
                     if head.startswith(b"%PDF-"):
                         media, head = "application/pdf", None
                     elif _looks_textual(head):
-                        media = "text/plain"
+                        # No (usable) Content-Type: a page that starts like HTML is
+                        # extracted as HTML, not handed out as raw markup.
+                        start = head[:SNIFF_BYTES].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+                        media = "text/html" if start.startswith((b"<!doctype html", b"<html")) else "text/plain"
                         if len(head) >= SNIFF_BYTES:
                             head += await _read_upto(stream, self.max_bytes + 1 - len(head))
                     else:

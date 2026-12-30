@@ -27,7 +27,9 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -57,11 +59,23 @@ PASS_ENV = ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO")
 POLL_SECONDS = 0.2
 
 
+# What _install leaves behind for a moment when it replaces a checkout. Matched
+# exactly: `.old-anything` is also a legal repository name.
+_LEFTOVER = re.compile(r"\.old-.+-[0-9a-f]{32}")
+
+
 def _is_wiki_dir(p: Path) -> bool:
     """A cached wiki inside an owner directory. Repository names may start with
-    a dot (`.github`), so only the `.old-*` leftovers of a replaced checkout
-    are skipped -- not every dot-directory."""
-    return p.is_dir() and not p.name.startswith(".old-")
+    a dot (`.github`, even `.old-x`), so only _install's own leftovers are
+    skipped -- not every dot-directory."""
+    return p.is_dir() and not _LEFTOVER.fullmatch(p.name)
+
+
+def _kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def dir_bytes(path: Path) -> int:
@@ -158,23 +172,42 @@ class WikiCache:
     def _touch(self, d: Path, meta: dict[str, Any]) -> None:
         meta["last_used"] = self.clock()
         try:
-            (d / META).write_text(json.dumps(meta), encoding="utf-8")
+            # Replaced in one step: expire() and _evict() read this file from another
+            # thread, and a half-written one reads as "no metadata" -- a wiki to delete.
+            tmp = d / f"{META}.{uuid.uuid4().hex}"
+            tmp.write_text(json.dumps(meta), encoding="utf-8")
+            os.replace(tmp, d / META)
         except OSError:
             pass
 
-    async def checkout(self, owner: str, repo: str, *, private: bool) -> WikiCheckout:
+    def _read_own(self, d: Path, repo_id: int | None) -> dict[str, Any] | None:
+        """The cached checkout in `d`, if it belongs to this repository. The
+        directory is named after owner/repo, and a name can change hands: a
+        private repository renamed away, a new public one created under the old
+        name. A checkout recorded for another repository id (or, from before
+        ids were recorded, for none) is not this repository's wiki."""
+        meta = self._read_meta(d)
+        if meta is not None and repo_id is not None and meta.get("repo_id") != repo_id:
+            return None
+        return meta
+
+    async def checkout(self, owner: str, repo: str, *, private: bool, repo_id: int | None = None) -> WikiCheckout:
         d = self._dir(owner, repo)
-        meta = await anyio.to_thread.run_sync(lambda: self._read_meta(d))
+        meta = await anyio.to_thread.run_sync(lambda: self._read_own(d, repo_id))
         if meta and self.clock() - float(meta.get("fetched_at", 0)) < self.wiki.ttl_seconds:
             await anyio.to_thread.run_sync(lambda: self._touch(d, meta))
             return WikiCheckout(d / CHECKOUT, meta.get("commit"), float(meta["fetched_at"]), int(meta.get("bytes", 0)))
         async with self._lock:
-            meta = await anyio.to_thread.run_sync(lambda: self._read_meta(d))
+            meta = await anyio.to_thread.run_sync(lambda: self._read_own(d, repo_id))
             if meta and self.clock() - float(meta.get("fetched_at", 0)) < self.wiki.ttl_seconds:
                 return WikiCheckout(d / CHECKOUT, meta.get("commit"), float(meta["fetched_at"]),
                                     int(meta.get("bytes", 0)))
+            if meta is None and d.exists():
+                # Another repository's checkout under this name (or an unreadable one):
+                # it must not outlive a failed clone below as this repository's wiki.
+                await anyio.to_thread.run_sync(lambda: shutil.rmtree(d, ignore_errors=True))
             try:
-                return await self._clone(owner, repo, d, private=private)
+                return await self._clone(owner, repo, d, private=private, repo_id=repo_id)
             except GitHubError as exc:
                 if meta and exc.code in ("WIKI_CLONE_TIMEOUT", "WIKI_CLONE_FAILED"):
                     await anyio.to_thread.run_sync(lambda: self._touch(d, meta))
@@ -214,7 +247,8 @@ class WikiCache:
             "clone", "--depth", "1", "--single-branch", "--no-tags", "--quiet", "--", url, str(target),
         ]
 
-    async def _clone(self, owner: str, repo: str, d: Path, *, private: bool) -> WikiCheckout:
+    async def _clone(self, owner: str, repo: str, d: Path, *, private: bool,
+                     repo_id: int | None = None) -> WikiCheckout:
         self.wiki.cache_dir.mkdir(parents=True, exist_ok=True)
         url = f"{self.settings.git_url.rstrip('/')}/{owner}/{repo}.wiki.git"
         tmp = self.wiki.cache_dir / f".tmp-{uuid.uuid4().hex}"
@@ -223,8 +257,12 @@ class WikiCache:
         started = time.monotonic()
         try:
             try:
+                # Its own session, so the whole process group can be killed: `git clone`
+                # runs the transfer in helper processes (git-remote-https) that outlive a
+                # kill of the parent and keep the stderr pipe open.
                 proc = await anyio.open_process(self._cmd(url, work), env=self._env(), stdin=subprocess.DEVNULL,
-                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                                start_new_session=True)
             except OSError:
                 raise GitHubError("WIKI_UNAVAILABLE", "git is not available on this server") from None
             err = b""
@@ -248,8 +286,11 @@ class WikiCache:
                         elif await anyio.to_thread.run_sync(lambda: dir_bytes(tmp)) > self.wiki.max_repo_bytes:
                             verdict = "too_large"
                         if verdict:
-                            proc.kill()
+                            _kill_group(proc.pid)
                             await proc.wait()
+                            # A helper that somehow survived must not keep drain() -- and
+                            # with it this call and the clone lock -- waiting for EOF.
+                            tg.cancel_scope.cancel()
                             break
                 code = proc.returncode
             if verdict == "timeout":
@@ -266,7 +307,8 @@ class WikiCache:
             await anyio.to_thread.run_sync(lambda: shutil.rmtree(work / ".git", ignore_errors=True))
             size = await anyio.to_thread.run_sync(lambda: dir_bytes(work))
             now = self.clock()
-            meta = {"owner": owner, "repo": repo, "commit": commit, "fetched_at": now, "last_used": now, "bytes": size}
+            meta = {"owner": owner, "repo": repo, "repo_id": repo_id, "commit": commit, "fetched_at": now,
+                    "last_used": now, "bytes": size}
             (tmp / META).write_text(json.dumps(meta), encoding="utf-8")
             await anyio.to_thread.run_sync(lambda: self._install(tmp, d))
             tmp = None  # moved into place
@@ -320,7 +362,7 @@ class WikiCache:
         now = self.clock()
         owners = [p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")]
         leftovers = [p for p in root.iterdir() if p.name.startswith((".tmp-", ".old-"))]
-        leftovers += [p for o in owners for p in o.iterdir() if p.name.startswith(".old-")]
+        leftovers += [p for o in owners for p in o.iterdir() if _LEFTOVER.fullmatch(p.name)]
         for p in leftovers:
             try:
                 if now - p.stat().st_mtime > 3600:

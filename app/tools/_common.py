@@ -11,7 +11,7 @@ Every tool runs through `tracked_call`:
 
 Errors reach the client as MCP tool errors (`isError: true`) whose text is a
 JSON object with a machine-readable `error` code (QUOTA_EXCEEDED,
-SEARCH_FAILED, NOT_IMPLEMENTED, ...).
+SEARCH_FAILED, ...).
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from app.services.container import AppServices
 from app.services.usage import (
     CANCELLED,
     ERROR,
-    NOT_IMPLEMENTED,
     OK,
     CallSummary,
     QuotaExceeded,
@@ -114,18 +113,3 @@ async def tracked_call(
             tool, client_id, status, ",".join(summary.providers) or "-",
             "-" if summary.result_count is None else summary.result_count, latency,
         )
-
-
-async def not_implemented(services: AppServices, tool: str, milestone: str, ctx: Context | None) -> str:
-    async def body(_usage_id: int, _client_id: str, _summary: CallSummary) -> dict[str, Any]:
-        raise ToolCallError(
-            {
-                "error": "NOT_IMPLEMENTED",
-                "tool": tool,
-                "milestone": milestone,
-                "message": f"{tool} is registered but not implemented yet (planned for {milestone}).",
-            },
-            usage_status=NOT_IMPLEMENTED,
-        )
-
-    return await tracked_call(services, ctx, tool, body)

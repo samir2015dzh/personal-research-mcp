@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 import unicodedata
 from datetime import UTC, datetime, timedelta, timezone
@@ -201,8 +202,11 @@ def main(argv: list[str] | None = None) -> int:
             "ops": _ops,
             "research": _research,
         }[args.command]
-        return handler(services, args)
-    except (ConfigError, ClientError, ValueError) as exc:
+        try:
+            return handler(services, args)
+        finally:
+            services.db.close()
+    except (ConfigError, ClientError, ValueError, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -306,6 +310,9 @@ def _ops(services: AppServices, args: argparse.Namespace) -> int:
     report = anyio.run(lambda: ops.egress_probe(services, proxy=args.proxy, rounds=args.rounds,
                                                 timeout=args.timeout))
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else ops.egress_table(report))
+    return 0
+
+
 def _research(services: AppServices, args: argparse.Namespace) -> int:
     store = services.research.store
     if args.action == "purge":

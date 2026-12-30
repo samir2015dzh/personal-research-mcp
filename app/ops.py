@@ -59,11 +59,17 @@ def backup_database(source: Path, target: Path) -> dict[str, Any]:
         except FileExistsError:
             raise ValueError(f"{target} already exists") from None
         os.close(fd)
-        with closing(sqlite3.connect(target)) as dst:
-            src.backup(dst)
-            dst.execute("PRAGMA journal_mode = DELETE")  # the copy is one self-contained file
-            check = dst.execute("PRAGMA integrity_check").fetchone()[0]
-            version = int(dst.execute("PRAGMA user_version").fetchone()[0])
+        try:
+            with closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+                dst.execute("PRAGMA journal_mode = DELETE")  # the copy is one self-contained file
+                check = dst.execute("PRAGMA integrity_check").fetchone()[0]
+                version = int(dst.execute("PRAGMA user_version").fetchone()[0])
+        except BaseException:
+            # No backup was made: leave no file that looks like one (and that
+            # makes the next attempt fail with "already exists").
+            target.unlink(missing_ok=True)
+            raise
     return {"source": str(source), "backup": str(target), "bytes": target.stat().st_size,
             "sha256": sha256_file(target), "integrity_check": check, "schema_version": version}
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 import httpx2
 import pytest
 
-from app.providers.base import ErrorCode, SearchRequest
+from app.providers.base import ErrorCode, ProviderError, SearchRequest
 from app.search.gateway import RateLimiter
 from app.search.ranking import INSUFFICIENT, NO_AUTHORITATIVE_SOURCE, PROVIDER_FAILED
 from app.search.router import SearchFailed
@@ -358,3 +358,123 @@ def test_route_plan_preserves_default_equal_and_other_preference_cases(services)
         for provider in services.search.providers:
             if provider != route.primary:
                 assert router.plan(route, provider) == (provider, route.primary)
+
+
+# ---- 0.12.0 ------------------------------------------------------------------------
+
+async def test_a_retry_is_a_metered_call_of_its_own(make_services, upstream, monkeypatch):
+    """The retry on 429 / 502 / 503 / 504 lived inside the adapter, invisible to
+    the request budget and the QPS limiter: a budget of 3 let 6 requests out."""
+    def tight(raw):
+        raw["providers"]["tavily"]["budgets"] = [{"metric": "requests", "window": "rolling", "seconds": 60, "limit": 3}]
+    services = make_services(mutate=tight)
+    upstream.on_search("tavily", httpx2.Response(503, headers={"retry-after": "0"}))
+    errors = []
+    for i in range(3):
+        with pytest.raises(ProviderError) as e:
+            await services.search.gateway.search("tavily", SearchRequest(f"query {i}"), usage_id=None, client_id="c1")
+        errors.append(e.value.code)
+    assert len(upstream.calls("tavily")) == 3
+    # call 2: its retry was refused by the budget, so the provider's answer is what is reported
+    assert errors == [ErrorCode.UPSTREAM_ERROR, ErrorCode.UPSTREAM_ERROR, ErrorCode.BUDGET_EXHAUSTED]
+    assert [(r["status"], r["http_status"]) for r in upstream_rows(services)] == [("error", 503)] * 3
+
+
+async def test_retry_then_success(services, upstream):
+    seen = []
+
+    def flaky(_request, _body):
+        seen.append(1)
+        return httpx2.Response(503, headers={"retry-after": "0"}) if len(seen) == 1 else DEFAULT_RESPONSES[("tavily", "/search")]
+
+    upstream.on_search("tavily", flaky)
+    out = await services.search.search("general", Q)
+    assert len(seen) == 2 and out.fallback_used is False and len(out.results) == 5
+    assert [(r["status"], r["billed_units"]) for r in upstream_rows(services)] == [("error", 0.0), ("ok", 1.0)]
+
+
+async def test_a_caller_leaving_as_the_answer_arrives_does_not_leave_the_row_pending(make_services, upstream):
+    import anyio
+
+    class CancelAsResponseArrives(httpx2.AsyncBaseTransport):
+        def __init__(self, inner):
+            self.inner, self.scope = inner, None
+
+        async def handle_async_request(self, request):
+            response = await self.inner.handle_async_request(request)
+            self.scope.cancel()
+            return response
+
+    for answer, expected in ((None, ("ok", 1.0)), (httpx2.Response(500), ("error", 0.0))):
+        if answer is not None:
+            upstream.on_search("tavily", answer)
+        services = make_services()
+        transport = CancelAsResponseArrives(upstream.transport)
+        services.search.providers["tavily"].transport = transport
+        with anyio.CancelScope() as transport.scope:
+            try:
+                await services.search.gateway.search(
+                    "tavily", SearchRequest(f"q {expected[0]}"), usage_id=None, client_id="c1")
+            except ProviderError:
+                pass
+        assert transport.scope.cancel_called
+        rows = [(r["status"], r["billed_units"]) for r in upstream_rows(services)]
+        assert rows[-1] == expected, rows
+
+
+async def test_no_answer_after_the_request_went_out_stays_booked(make_services, upstream):
+    """Cancelled calls were already kept as booked ("budgets never under-count");
+    a read timeout is the same uncertainty and was booked as free."""
+    def fail_with(exc):
+        def handler(_request, _body):
+            raise exc
+        return handler
+
+    services = make_services()
+    for query, failure in (("a", httpx2.ReadTimeout("x")), ("b", httpx2.ConnectError("x"))):
+        upstream.on_search("tavily", fail_with(failure))
+        with pytest.raises(ProviderError):
+            await services.search.gateway.search(
+                "tavily", SearchRequest(query, search_depth="advanced"), usage_id=None, client_id="c1")
+    assert [(r["error_code"], r["billed_units"]) for r in upstream_rows(services)] == [
+        (ErrorCode.TIMEOUT, 2.0), (ErrorCode.NETWORK_ERROR, 0.0)]
+
+
+async def test_callers_that_went_away_give_their_qps_slots_back():
+    """21 cancelled waiters at 4 QPS left the limiter "saturated" for 5 seconds
+    with nothing in flight, so the next search paid for a fallback."""
+    import anyio
+
+    lim = RateLimiter("bocha", qps=4, max_wait=10)
+    await lim.acquire()
+    with anyio.move_on_after(0.05):
+        async with anyio.create_task_group() as tg:
+            for _ in range(20):
+                tg.start_soon(lim.acquire)
+    assert lim.reserve() <= 0.25  # behind the one call that was really made, not behind 20 ghosts
+
+    lim = RateLimiter("bocha", qps=4, max_wait=10)
+    await lim.acquire()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(lim.acquire)  # the slot at +0.25 s: stays
+        with anyio.move_on_after(0.05):
+            await lim.acquire()  # the slot at +0.50 s: given back
+    assert 0.2 < lim.reserve() <= 0.25
+
+
+async def test_a_cache_that_cannot_store_does_not_lose_the_answer(services, upstream, monkeypatch):
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(services.search.gateway.cache, "put", broken)
+    out = await services.search.search("general", Q)
+    assert len(out.results) == 5 and out.attempts[0].error is None
+
+
+async def test_a_failed_catalog_lookup_is_not_repeated_before_every_search(services, upstream):
+    upstream.on("anysearch", "/v1/sub-domains", httpx2.Response(429, headers={"retry-after": "0"}))
+    for i in range(3):
+        out = await services.search.search("academic", SearchRequest(f"graph neural networks {i}"), allow_fallback=False)
+        assert out.results
+    assert len(upstream.calls("anysearch", "/v1/sub-domains")) == 2  # one more try, then remembered
+    assert len(upstream.calls("anysearch", "/v1/search")) == 3

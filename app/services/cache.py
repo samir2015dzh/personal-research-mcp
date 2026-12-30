@@ -73,7 +73,7 @@ class SearchCache:
         now = self.clock()
         ttl = self.ttl if ttl_seconds is None else timedelta(seconds=ttl_seconds)
         blob = json.dumps(value, ensure_ascii=False)
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO search_cache "
                 "(cache_key, provider, query_hash, result_json, created_at, expires_at, size_bytes) "
@@ -85,7 +85,7 @@ class SearchCache:
             self.prune()
 
     def prune(self) -> int:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             removed = conn.execute(
                 "DELETE FROM search_cache WHERE expires_at <= ?", (iso(self.clock()),)
             ).rowcount
