@@ -343,7 +343,7 @@ def test_cli_ops_prune(services, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_services", lambda: services)
     assert cli.main(["ops", "prune"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert set(out) == {"at", "cache", "wiki", "accounting"}
+    assert set(out) == {"at", "cache", "wiki", "accounting", "research"}
 
 
 # ---- client visibility (adapted §二) -----------------------------------------------------
@@ -432,3 +432,34 @@ def test_backup_source_path_with_uri_fragment_character(tmp_path):
         saved.close()
     if os.name == "posix":
         assert target.stat().st_mode & 0o777 == 0o600
+
+
+# ---- 0.12.0 --------------------------------------------------------------------------------
+
+def test_a_failed_backup_leaves_no_file(tmp_path, monkeypatch, capsys):
+    """An empty file stayed at the target and the retry said "already exists"."""
+    from app import cli
+
+    src = tmp_path / "live.db"
+    src.write_bytes(b"this is not a database " * 400)
+    out = tmp_path / "backup" / "search.db"
+    for _ in range(2):
+        with pytest.raises(sqlite3.DatabaseError):
+            ops.backup_database(src, out)
+        assert not out.exists()
+    # ... and the command line reports it as an error, not as a traceback
+    monkeypatch.setattr(cli, "load_settings", lambda: dataclasses.replace(load_settings(), database_path=src))
+    assert cli.main(["ops", "backup", "--out", str(out)]) == 2
+    assert "error: file is not a database" in capsys.readouterr().err and not out.exists()
+
+
+def test_cli_egress_probe_returns_an_exit_status(services, monkeypatch, capsys):
+    from app import cli
+
+    async def probe(_services, **_kw):
+        return {"rounds": 1, "timeout_seconds": 1, "proxy": None, "direct": {}, "via_proxy": None,
+                "recommendation": {"choice": "undecided", "reason": "x"}, "configured": "direct"}
+
+    monkeypatch.setattr(cli, "_services", lambda: services)
+    monkeypatch.setattr(ops, "egress_probe", probe)
+    assert cli.main(["ops", "egress-probe", "--rounds", "1"]) == 0  # it fell off the end: None

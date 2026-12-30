@@ -131,7 +131,7 @@ def parse_url(raw: str) -> tuple[str, str, str, int]:
         raise UrlBlocked("INVALID_URL", "url is empty")
     if len(url) > MAX_URL_LENGTH:
         raise UrlBlocked("INVALID_URL", f"url longer than {MAX_URL_LENGTH} characters")
-    if any(c in url for c in "\r\n\t\x00") or any(ord(c) < 0x20 for c in url):
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
         raise UrlBlocked("INVALID_URL", "url contains control characters")
     try:
         parts = urlsplit(url)

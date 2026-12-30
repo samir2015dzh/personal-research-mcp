@@ -267,3 +267,113 @@ def test_dot_prefixed_repositories_expire_and_count_towards_the_cap(tmp_path):
     stale.mkdir()
     cache._evict(keep=None)
     assert stale.exists()
+
+
+# ---- 0.12.0: findings of the second review -------------------------------------------
+
+def build_with(settings, upstream, clock, web, remote, cache_dir, gh=None):
+    gs = GitHubSettings(token=TOKEN, git_url=f"file://{remote}",
+                        wiki=WikiSettings(cache_dir=cache_dir, clone_timeout_seconds=30))
+    return build_services(settings, search_config=make_search_config(), transport=upstream.transport, clock=clock,
+                          web_transport=web.transport, resolver=web.resolve, github_settings=gs,
+                          github_transport=(gh or FakeGitHub()).transport)
+
+
+async def test_a_cached_wiki_is_not_served_for_another_repository_of_the_same_name(
+        settings, upstream, clock, web, remote, tmp_path):
+    """The disk cache is a directory named owner/repo. A private repository
+    renamed away and a new public one under the old name: the cached private
+    wiki was served to everyone for up to 7 days."""
+    gh = FakeGitHub()
+    svc = build_with(settings, upstream, clock, web, remote, tmp_path / "wiki", gh)
+    svc.registry.create("owner", owner_name="测试员", device_label="Desktop", github_repos="*")
+    svc.registry.create("guest", owner_name="测试员", device_label="phone")
+    gh.on(REPO, private_repo(id=1))
+    make_wiki(remote, "octo-org", "hello-world", {"Home.md": b"PRIVATE-WIKI\n"})
+    owner_ctx, guest_ctx = CallContext(client_id="owner", usage_id=None), CallContext(client_id="guest", usage_id=None)
+    assert "PRIVATE-WIKI" in (await svc.github.get_wiki(owner_ctx, "octo-org", "hello-world", page="Home"))["content"]
+    shutil.rmtree(remote / "octo-org" / "hello-world.wiki.git")  # the wiki moved away with the rename
+    gh.on(REPO, {**fx("repo.json"), "id": 2, "has_wiki": True})  # a new public repository took the name
+    svc.github._meta.clear()
+    with pytest.raises(GitHubError) as e:
+        await svc.github.get_wiki(guest_ctx, "octo-org", "hello-world", page="Home")
+    assert e.value.code == "WIKI_NOT_FOUND"
+    assert not (tmp_path / "wiki" / "octo-org" / "hello-world").exists()  # nothing left to stale-serve
+
+
+@pytest.mark.parametrize("layout", ["relative", "symlinked"])
+async def test_wiki_pages_read_whatever_the_cache_directory_looks_like(
+        settings, upstream, clock, web, remote, tmp_path, monkeypatch, layout):
+    make_wiki(remote, "octo-org", "hello-world", PAGES)
+    if layout == "relative":  # the default when DATA_DIR is not set: data/wiki
+        monkeypatch.chdir(tmp_path)
+        cache_dir = Path("data/wiki")
+    else:
+        (tmp_path / "real").mkdir()
+        os.symlink(tmp_path / "real", tmp_path / "data")
+        cache_dir = tmp_path / "data" / "wiki"
+    svc = build_with(settings, upstream, clock, web, remote, cache_dir)
+    out = await svc.github.get_wiki(CallContext(client_id="tester", usage_id=None), "octo-org", "hello-world", page="Home")
+    assert out["file"] == "Home.md" and out["content"].startswith("# Home")
+
+
+async def test_a_partial_wiki_read_is_not_reported_complete(settings, upstream, clock, web, remote, tmp_path):
+    make_wiki(remote, "octo-org", "hello-world", {"Home.md": b"".join(b"line %d\n" % i for i in range(1, 101))})
+    svc = build_with(settings, upstream, clock, web, remote, tmp_path / "wiki")
+    c = CallContext(client_id="tester", usage_id=None)
+    part = await svc.github.get_wiki(c, "octo-org", "hello-world", page="Home", end_line=2)
+    assert part["end_line"] == 2 and part["total_lines"] == 100 and part["complete"] is False
+    assert (await svc.github.get_wiki(c, "octo-org", "hello-world", page="Home"))["complete"] is True
+
+
+async def test_a_stalled_clone_ends_at_the_timeout_and_releases_the_lock(tmp_path):
+    """`git clone` runs the transfer in helper processes. Killing only the parent
+    left them holding the stderr pipe: the call never returned and every other
+    wiki clone waited behind it."""
+    import socket
+    import threading
+    import time
+
+    import anyio
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    held: list[socket.socket] = []
+
+    def accept_and_say_nothing() -> None:
+        while True:
+            try:
+                held.append(server.accept()[0])
+            except OSError:
+                return
+
+    threading.Thread(target=accept_and_say_nothing, daemon=True).start()
+    gs = GitHubSettings(token="t", git_url=f"http://127.0.0.1:{server.getsockname()[1]}",
+                        wiki=WikiSettings(cache_dir=tmp_path / "wiki", clone_timeout_seconds=1.0))
+    cache = WikiCache(gs)
+    started = time.monotonic()
+    try:
+        with anyio.fail_after(20):
+            for repo in ("hello-world", "another"):  # the second proves the lock was released
+                with pytest.raises(GitHubError) as e:
+                    await cache.checkout("octo-org", repo, private=False)
+                assert e.value.code == "WIKI_CLONE_TIMEOUT"
+    finally:
+        for s in held:
+            s.close()
+        server.close()
+    assert time.monotonic() - started < 15
+
+
+async def test_a_repository_named_like_a_leftover_keeps_its_wiki(wiki_settings, remote, tmp_path):
+    make_wiki(remote, "octo-org", ".old-site", {"Home.md": b"# Home\n"})
+    cache = WikiCache(wiki_settings)
+    await cache.checkout("octo-org", ".old-site", private=False)
+    d = tmp_path / "wiki" / "octo-org" / ".old-site"
+    os.utime(d, (1, 1))  # looks hours old
+    assert cache.expire()["leftovers"] == 0 and (d / "meta.json").exists()
+    real_leftover = tmp_path / "wiki" / "octo-org" / (".old-site-" + "a" * 32)
+    real_leftover.mkdir()
+    os.utime(real_leftover, (1, 1))
+    assert cache.expire()["leftovers"] == 1 and not real_leftover.exists() and d.exists()

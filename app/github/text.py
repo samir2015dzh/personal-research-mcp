@@ -114,7 +114,11 @@ def chunk_lines(text: str, start_line: int | None, end_line: int | None, max_byt
     max_bytes, up to MAX_BYTES_CAP, to get it whole).
     """
     budget = clamp_max_bytes(max_bytes)
-    lines = text.splitlines(keepends=True)
+    # Lines end at "\n" only, as git, GitHub's #L anchors and patch hunks count them.
+    # str.splitlines() also breaks on form feed, U+2028 and friends, which shifted
+    # every line number after the first such character.
+    lines = text.split("\n")
+    lines = [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
     total = len(lines)
     start = 1 if start_line is None else start_line
     if start < 1:

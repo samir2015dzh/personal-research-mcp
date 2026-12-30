@@ -87,6 +87,13 @@ class JobBudget:
             self.stopped = reason
             self.stop_message = message
 
+    def cancel(self, message: str) -> None:
+        """The client's cancel. It also replaces a limit the job already stopped
+        on while its last calls were finishing: the client was told "status
+        becomes cancelled", and the job used to end as done / budget instead."""
+        if self.stopped != STOP_SHUTDOWN:
+            self.stopped, self.stop_message = STOP_CANCELLED, message
+
     def check_deadline(self) -> None:
         if self.stopped is None and self.clock() >= self.deadline:
             self.stop(LIMIT_SECONDS, "the job's time limit was reached")
@@ -101,28 +108,36 @@ class JobBudget:
         return JobBudgetRefused(self.stopped or limit, self.stop_message or message)
 
     # ---- upstream calls (called by the gateway) -----------------------------------
-    def reserve_call(self, provider: str, units: float, unit: str) -> Ticket:
-        """Claim one upstream call (and its credits). Synchronous: atomic in the event loop."""
+    def check_call(self, units: float, unit: str) -> float:
+        """Refuse (JobBudgetRefused, stopping the job) when one more call does not
+        fit. Claims nothing; returns the credits the call would take."""
         self.check_deadline()
         if self.stopped is not None:
             raise JobBudgetRefused(self.stopped, f"research job stopped ({self.stopped}); no further calls")
         if self.calls + 1 > self.max_calls:
             raise self._refuse(LIMIT_CALLS, f"research job budget: max_calls ({self.max_calls}) reached")
         credits = float(units) if unit == CREDIT_UNIT else 0.0
+        if credits and self.max_credits <= 0:
+            # max_credits = 0 is "spend no credits": the providers billed in credits
+            # are passed over and the job goes on with the others. (Refusing here
+            # used to stop the whole job before anything was sent.)
+            raise JobBudgetRefused(LIMIT_CREDITS, "research job budget: max_credits is 0, credit-billed calls are not made")
         if credits and self.credits + credits > self.max_credits:
             raise self._refuse(
                 LIMIT_CREDITS,
                 f"research job budget: max_credits ({self.max_credits:g}) would be exceeded "
                 f"({self.credits:g} used, {credits:g} needed)",
             )
+        return credits
+
+    def reserve_call(self, provider: str, units: float, unit: str) -> Ticket:
+        """Claim one upstream call (and its credits). Synchronous: atomic in the
+        event loop. The gateway claims right before it sends, after every local
+        check has passed, so a ticket is always a call that goes out."""
+        credits = self.check_call(units, unit)
         self.calls += 1
         self.credits += credits
         return Ticket(provider, credits)
-
-    def release(self, ticket: Ticket) -> None:
-        """The call was not sent after all (provider budget / local rate limit)."""
-        self.calls -= 1
-        self.credits -= ticket.credits
 
     def settle(self, ticket: Ticket, billed_units: float, unit: str) -> None:
         """Replace the estimate by what was booked for the call."""

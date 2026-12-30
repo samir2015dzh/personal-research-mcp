@@ -283,6 +283,7 @@ def build_admin_app(services: AppServices, settings: Settings | None = None) -> 
     registry = services.registry
     sessions = SessionStore(settings.admin_session_ttl_seconds)
     throttle = LoginThrottle()
+    login_lock = anyio.Lock()
     try:
         from app.admin.passwords import parse_hash
 
@@ -377,11 +378,20 @@ def build_admin_app(services: AppServices, settings: Settings | None = None) -> 
             return respond(_page("登录", _login_form("throttled"), narrow=True), 429)
         data = await form(request)
         password = data.get("password", "")
-        ok = bool(password) and await anyio.to_thread.run_sync(
-            verify_password, password, settings.admin_password_hash
-        )
+        # One guess at a time, and the limit is looked at again once it is this
+        # guess's turn: checked only before the awaits above, a burst of parallel
+        # requests all passed it before the first failure was counted (and each
+        # ran a 32 MiB scrypt at once).
+        async with login_lock:
+            if throttle.blocked():
+                logger.warning("admin: login throttled (peer %s)", peer(request))
+                return respond(_page("登录", _login_form("throttled"), narrow=True), 429)
+            ok = bool(password) and await anyio.to_thread.run_sync(
+                verify_password, password, settings.admin_password_hash
+            )
+            if not ok:
+                throttle.fail()
         if not ok:
-            throttle.fail()
             await anyio.to_thread.run_sync(lambda: store.audit("login_failed", None, peer(request)))
             logger.warning("admin: login failed (peer %s)", peer(request))
             return redirect("/login?e=bad")

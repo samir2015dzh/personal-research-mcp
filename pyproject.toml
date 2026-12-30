@@ -1,6 +1,6 @@
 [project]
 name = "personal-research-mcp"
-version = "0.11.0"
+version = "0.12.0"
 description = "Shared search / web-reading / GitHub-reading MCP server for multiple AI clients (no server-side LLM)."
 requires-python = ">=3.12"
 dependencies = [

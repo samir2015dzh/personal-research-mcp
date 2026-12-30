@@ -56,7 +56,12 @@ def register(mcp: MCPServer, services: AppServices) -> None:
             try:
                 if not github.configured:
                     raise not_configured()
-                payload = await run(github, gctx)
+                try:
+                    payload = await run(github, gctx)
+                except GitHubError as exc:
+                    if exc.code != "GITHUB_MOVED" or not github.forget_cached(gctx):
+                        raise
+                    payload = await run(github, gctx)  # once more, with the repository looked up afresh
             except GitHubError as exc:
                 summary.providers = gctx.providers
                 summary.result_count = 0

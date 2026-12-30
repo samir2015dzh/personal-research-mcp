@@ -158,6 +158,10 @@ def create_mcp_app(settings: Settings, services: AppServices) -> ASGIApp:
                         await closer()
                     except Exception:
                         logger.exception("shutdown: closing upstream connections failed")
+                try:  # last: fold the WAL back into the database file
+                    await anyio.to_thread.run_sync(services.db.close)
+                except Exception:
+                    logger.exception("shutdown: closing the database failed")
 
     starlette_app.router.lifespan_context = lifespan
     logger.info(

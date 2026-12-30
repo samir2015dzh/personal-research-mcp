@@ -50,6 +50,7 @@ from app.services.cache import SearchCache, request_hash
 logger = logging.getLogger("app.reader")
 
 NOT_FOUND_STATUSES = (404, 410)
+LOCAL_EXTRACTIONS = 4  # local page extractions running at the same time
 BINARY_TYPES = (ex.PDF, ex.IMAGE, ex.VIDEO, ex.AUDIO, ex.BINARY)
 METHOD_NAMES = {
     "tavily": "tavily_extract",
@@ -152,6 +153,11 @@ class WebReader:
         self.cache = cache
         self.resolver = resolver
         self._flights: dict[str, _ReadFlight] = {}
+        # Parsing a page is CPU work on third-party input, with no deadline (a
+        # thread cannot be stopped). A few at a time: pages built to be slow to
+        # parse then tie up these slots, not the whole worker pool that
+        # authentication and every database call also run on.
+        self._extracting = anyio.CapacityLimiter(LOCAL_EXTRACTIONS)
         self.fetcher = Fetcher(
             user_agent=config.user_agent,
             timeout=config.fetch_timeout_seconds,
@@ -345,6 +351,8 @@ class WebReader:
         # has the page: take them from it (metadata pass only, no main-content
         # extraction) in a worker thread while the tiers run, so it adds no
         # latency. Not when the local tier goes first: that one extracts all of it.
+        # And not when every extraction slot is taken: an answer a provider tier
+        # already gave must not wait behind other pages' parsing for a bonus.
         page_meta: list[ex.PageMetadata | None] = []
         want_meta = (probe is not None and probe.ok and bool(probe.body) and resource == ex.HTML
                      and chain[:1] != ["local"])
@@ -352,8 +360,12 @@ class WebReader:
         async def read_page_meta() -> None:
             assert probe is not None
             body, charset = probe.body or b"", probe.charset
+            if not self._extracting.available_tokens:
+                return
             try:
-                got = await anyio.to_thread.run_sync(lambda: ex.extract_html_metadata(body, charset, final_url))
+                got = await anyio.to_thread.run_sync(
+                    lambda: ex.extract_html_metadata(body, charset, final_url), limiter=self._extracting
+                )
             except Exception:  # metadata is a bonus: never fail a paid read over it
                 logger.exception("read_url: page metadata extraction failed for %s", source_domain(final_url))
                 got = None
@@ -431,10 +443,22 @@ class WebReader:
             "metadata": metadata,
             "cache_hit": False,
         }
-        stored = dict(payload)
-        stored["content"] = winner.content[: self.config.max_content_length_cap]
-        flight.value = stored  # identical reads waiting on this one are answered from it
-        await anyio.to_thread.run_sync(lambda: self.cache.put(key, "reader", final_url, stored))
+        # A research job whose budget refused a provider tier got a lesser copy
+        # for a reason of its own (job stopped, max_credits, the research share of
+        # a provider budget). That copy is the job's: sharing it gave every other
+        # client the local-tier text for the cache lifetime, attempts included.
+        private = active_budget() is not None and any(
+            not a.called and (a.error or {}).get("code") == ErrorCode.BUDGET_EXHAUSTED
+            for a in attempts if a.tier != "local"
+        )
+        if not private:
+            stored = dict(payload)
+            stored["content"] = winner.content[: self.config.max_content_length_cap]
+            flight.value = stored  # identical reads waiting on this one are answered from it
+            try:
+                await anyio.to_thread.run_sync(lambda: self.cache.put(key, "reader", final_url, stored))
+            except Exception:  # the read is done (and maybe paid for): a failing cache must not lose it
+                logger.exception("read_url: could not cache the copy of %s", source_domain(final_url))
         return ReadOutcome(_finish(payload, limit, include_metadata), providers, False, costs)
 
     # ---- steps ------------------------------------------------------------------
@@ -466,10 +490,23 @@ class WebReader:
         # CPU-bound (lxml + trafilatura; seconds for a multi-megabyte page): run it
         # in a worker thread, never on the event loop that serves every other request.
         body, charset, content_type = probe.body, probe.charset, probe.content_type
-        if content_type in ("text/html", "application/xhtml+xml"):
-            got = await anyio.to_thread.run_sync(lambda: ex.extract_html(body, charset, final_url))
-        else:
-            got = await anyio.to_thread.run_sync(lambda: ex.extract_text(body, charset, content_type, final_url))
+        try:
+            if content_type in ("text/html", "application/xhtml+xml"):
+                got = await anyio.to_thread.run_sync(
+                    lambda: ex.extract_html(body, charset, final_url), limiter=self._extracting
+                )
+            else:
+                got = await anyio.to_thread.run_sync(
+                    lambda: ex.extract_text(body, charset, content_type, final_url), limiter=self._extracting
+                )
+        except Exception:
+            # The page decides what the parsers are fed. A page they choke on is a
+            # failed tier, like any other: it used to end the whole call as
+            # INTERNAL_ERROR after the provider tiers had been paid for, and --
+            # never remembered -- again on every retry.
+            logger.exception("read_url: local extraction failed for %s", source_domain(final_url))
+            attempts.append(TierAttempt("local", False, error={"code": "EXTRACTION_ERROR"}))
+            return None
         local_cache.append(got)
         warnings: list[str] = []  # blocking: this tier did not really read the page
         if got.js_required:

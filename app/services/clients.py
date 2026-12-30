@@ -177,7 +177,7 @@ class ClientRegistry:
             args.append(_repos(github_repos))
         if not sets:
             raise ClientError("nothing to update")
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             cur = conn.execute(
                 f"UPDATE clients SET {', '.join(sets)} WHERE client_id = ?", (*args, client_id)
             )
@@ -198,7 +198,7 @@ class ClientRegistry:
         return _row_to_client(row) if row else None
 
     def revoke(self, client_id: str) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             cur = conn.execute(
                 "UPDATE clients SET enabled = 0, revoked_at = ? WHERE client_id = ? AND enabled = 1",
                 (utcnow(), client_id),

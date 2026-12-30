@@ -132,7 +132,7 @@ class SecretStore:
 
     # ---- audit -----------------------------------------------------------------
     def audit(self, action: str, provider: str | None, peer: str | None, detail: str | None = None) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "INSERT INTO admin_audit (created_at, action, provider, peer, detail) VALUES (?, ?, ?, ?, ?)",
                 (_now(), action, provider, peer, detail),

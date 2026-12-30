@@ -115,11 +115,19 @@ class ProviderError(Exception):
         *,
         http_status: int | None = None,
         request_id: str | None = None,
+        retry_after: float | None = None,
+        maybe_billed: bool = False,
     ):
         self.provider = provider
         self.code = code
         self.http_status = http_status
         self.request_id = request_id
+        # Seconds after which the same request is worth one more try (429 / 502 /
+        # 503 / 504 with no or a short Retry-After); None: do not retry.
+        self.retry_after = retry_after
+        # The request reached the provider and no answer came back (read timeout,
+        # connection lost mid-response): it may have been processed and billed.
+        self.maybe_billed = maybe_billed
         self.message = message or code
         super().__init__(f"{provider}: {code}" + (f" (HTTP {http_status})" if http_status else ""))
 
@@ -379,69 +387,65 @@ class BaseSearchProvider:
         timeout: float | None = None,
         status_map: dict[int, str] | None = None,
     ) -> tuple[Any, httpx2.Response]:
+        """One HTTP attempt. Retrying is the gateway's job (ProviderError.retry_after
+        says when it is worth it), so that every attempt takes a QPS slot, a budget
+        row and -- inside a research job -- a call of the job's budget."""
         url = self.settings.base_url.rstrip("/") + path
-        attempts = 1 + max(0, self.settings.retries)
-        last_error: ProviderError | None = None
-        for attempt in range(attempts):
-            started = time.monotonic()
-            per_operation = timeout or self.settings.timeout_seconds
-            total = per_operation * TOTAL_TIMEOUT_FACTOR
-            try:
-                with anyio.fail_after(total):
-                    response = await self._pool.get().request(
-                        method, url, json=json_body, params=params, headers=self._headers(),
-                        timeout=per_operation,
-                    )
-            except httpx2.TimeoutException as exc:
-                raise ProviderError(self.name, ErrorCode.TIMEOUT, "request timed out") from exc
-            except httpx2.HTTPError as exc:
-                raise ProviderError(
-                    self.name, ErrorCode.NETWORK_ERROR, f"network error: {type(exc).__name__}"
-                ) from exc
-            except TimeoutError:
-                raise ProviderError(
-                    self.name, ErrorCode.TIMEOUT, f"no complete response within {total:g}s"
-                ) from None
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            request_id = self.request_id_from(response)
-            if response.status_code >= 400:
-                code = (status_map or {}).get(response.status_code) or self.map_status(response.status_code)
-                # Status and request id only -- never the body (may hold credentials).
-                logger.warning(
-                    "provider error: provider=%s status=%s code=%s request_id=%s latency_ms=%s",
-                    self.name,
-                    response.status_code,
-                    code,
-                    request_id or "-",
-                    elapsed_ms,
+        started = time.monotonic()
+        per_operation = timeout or self.settings.timeout_seconds
+        total = per_operation * TOTAL_TIMEOUT_FACTOR
+        try:
+            with anyio.fail_after(total):
+                response = await self._pool.get().request(
+                    method, url, json=json_body, params=params, headers=self._headers(),
+                    timeout=per_operation,
                 )
-                last_error = ProviderError(
-                    self.name,
-                    code,
-                    f"{self.name} returned HTTP {response.status_code}",
-                    http_status=response.status_code,
-                    request_id=request_id,
-                )
-                retryable = response.status_code in (429, 502, 503, 504)
-                if retryable and attempt + 1 < attempts:
-                    delay = _retry_delay(response, attempt)
-                    if delay is not None:
-                        await anyio.sleep(delay)
-                        continue
-                raise last_error
-            try:
-                data = response.json()
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-                raise ProviderError(
-                    self.name,
-                    ErrorCode.INVALID_RESPONSE,
-                    "response is not valid JSON",
-                    http_status=response.status_code,
-                    request_id=request_id,
-                ) from exc
-            return data, response
-        assert last_error is not None  # pragma: no cover
-        raise last_error  # pragma: no cover
+        except httpx2.TimeoutException as exc:
+            sent = not isinstance(exc, httpx2.ConnectTimeout | httpx2.PoolTimeout)
+            raise ProviderError(self.name, ErrorCode.TIMEOUT, "request timed out", maybe_billed=sent) from exc
+        except httpx2.HTTPError as exc:
+            sent = not isinstance(
+                exc, httpx2.ConnectError | httpx2.UnsupportedProtocol | httpx2.ProxyError | httpx2.LocalProtocolError
+            )
+            raise ProviderError(
+                self.name, ErrorCode.NETWORK_ERROR, f"network error: {type(exc).__name__}", maybe_billed=sent
+            ) from exc
+        except TimeoutError:
+            raise ProviderError(
+                self.name, ErrorCode.TIMEOUT, f"no complete response within {total:g}s", maybe_billed=True
+            ) from None
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        request_id = self.request_id_from(response)
+        if response.status_code >= 400:
+            code = (status_map or {}).get(response.status_code) or self.map_status(response.status_code)
+            # Status and request id only -- never the body (may hold credentials).
+            logger.warning(
+                "provider error: provider=%s status=%s code=%s request_id=%s latency_ms=%s",
+                self.name,
+                response.status_code,
+                code,
+                request_id or "-",
+                elapsed_ms,
+            )
+            raise ProviderError(
+                self.name,
+                code,
+                f"{self.name} returned HTTP {response.status_code}",
+                http_status=response.status_code,
+                request_id=request_id,
+                retry_after=_retry_delay(response) if response.status_code in (429, 502, 503, 504) else None,
+            )
+        try:
+            data = _scrub(response.json())
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            raise ProviderError(
+                self.name,
+                ErrorCode.INVALID_RESPONSE,
+                "response is not valid JSON",
+                http_status=response.status_code,
+                request_id=request_id,
+            ) from exc
+        return data, response
 
     def _invalid(self, what: str, response: httpx2.Response | None = None) -> ProviderError:
         return ProviderError(
@@ -456,7 +460,10 @@ class BaseSearchProvider:
 MAX_RETRY_AFTER_SECONDS = 2.0
 
 
-def _retry_delay(response: httpx2.Response, attempt: int) -> float | None:
+RETRY_DELAY_SECONDS = 0.5
+
+
+def _retry_delay(response: httpx2.Response) -> float | None:
     """Delay before a retry, or None when the provider asks us to wait too long
     (then we fail fast and let the router fall back instead of blocking)."""
     retry_after = response.headers.get("retry-after")
@@ -465,8 +472,31 @@ def _retry_delay(response: httpx2.Response, attempt: int) -> float | None:
             seconds = float(retry_after)
         except ValueError:
             return None
-        return seconds if seconds <= MAX_RETRY_AFTER_SECONDS else None
-    return 0.5 * (attempt + 1)
+        return seconds if 0 <= seconds <= MAX_RETRY_AFTER_SECONDS else None
+    return RETRY_DELAY_SECONDS
+
+
+def _scrub(value: Any) -> Any:
+    """Provider JSON with lone surrogates replaced by U+FFFD.
+
+    `"\\ud83d"` (half an emoji: a snippet cut in the middle by a UTF-16 backend)
+    is valid JSON and a valid Python str, but it cannot be encoded as UTF-8 --
+    and everything downstream does that: the cache, the research store, the tool
+    result. One such character failed a paid call after the fact, and a whole
+    research job with it."""
+    if isinstance(value, str):
+        if value.isascii():
+            return value
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return value
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {_scrub(k): _scrub(v) for k, v in value.items()}
+    return value
 
 
 def post_filter_domains(

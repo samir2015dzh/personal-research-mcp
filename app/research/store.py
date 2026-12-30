@@ -39,7 +39,7 @@ class ResearchStore:
         self, *, job_id: str, client_id: str, mode: str, request: dict[str, Any], limits: dict[str, Any],
         queries_total: int, now: datetime,
     ) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "INSERT INTO research_jobs (job_id, client_id, status, mode, request_json, limits_json, "
                 "queries_total, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -96,7 +96,7 @@ class ResearchStore:
         return [_job(r) for r in rows]
 
     def set_usage(self, job_id: str, usage_id: int) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute("UPDATE research_jobs SET usage_id = ? WHERE job_id = ?", (usage_id, job_id))
 
     def progress(self, job_id: str, **fields: Any) -> None:
@@ -106,7 +106,7 @@ class ResearchStore:
         if "queries_json" in fields:
             fields["queries_json"] = _dumps(fields["queries_json"])
         sets = ", ".join(f"{k} = ?" for k in fields)
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(f"UPDATE research_jobs SET {sets} WHERE job_id = ?", (*fields.values(), job_id))
 
     def cancel_requested(self, job_id: str) -> bool:
@@ -136,7 +136,7 @@ class ResearchStore:
         queries: list[dict[str, Any]] | None, ledger: dict[str, Any], counters: dict[str, Any], now: datetime,
         retention: timedelta,
     ) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "UPDATE research_jobs SET status = ?, stop_reason = ?, budget_limit = ?, error_json = ?, "
                 "queries_json = COALESCE(?, queries_json), ledger_json = ?, finished_at = ?, expires_at = ?, "
@@ -158,7 +158,7 @@ class ResearchStore:
 
     def purge_expired(self, now: datetime) -> int:
         """Delete finished jobs past their retention (their sources go with them)."""
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             return conn.execute(
                 "DELETE FROM research_jobs WHERE expires_at IS NOT NULL AND expires_at <= ?", (iso(now),)
             ).rowcount
@@ -172,7 +172,7 @@ class ResearchStore:
             )
 
     def update_source(self, job_id: str, source: dict[str, Any], content: str | None) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "UPDATE research_sources SET source_json = ?, content = ?, content_chars = ? "
                 "WHERE job_id = ? AND seq = ?",

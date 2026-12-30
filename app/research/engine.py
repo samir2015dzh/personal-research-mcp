@@ -199,7 +199,7 @@ def plan_job(
         if len(queries) > cfg.max_queries:
             raise ResearchInvalid(f"at most {cfg.max_queries} queries per job ({len(queries)} given)")
         default_top = cfg.default_read_top if read_top is None else _int(read_top, 0, cfg.max_read_top, "read_top")
-        seen: set[tuple[str, tuple[str, ...] | None, str]] = set()
+        seen: dict[tuple[Any, ...], QueryPlan] = {}
         for i, item in enumerate(queries):
             where = f"queries[{i}]"
             if isinstance(item, str):
@@ -216,24 +216,32 @@ def plan_job(
                     raise ResearchInvalid(f"{where}.providers must be a non-empty list of {list(providers_known)}")
                 prov = list(dict.fromkeys(prov))
             q_route = _choice(item.get("route", route), ROUTE_NAMES, f"{where}.route")
-            key = (q, tuple(prov) if prov else None, q_route)
-            if key in seen:
-                continue  # exact duplicate of an earlier query
-            seen.add(key)
             tr = item.get("time_range", time_range)
-            plans.append(
-                QueryPlan(
-                    index=len(plans),
-                    query=q,
-                    route=q_route,
-                    providers=prov,
-                    read=_choice(item.get("read", read), READ_DEPTHS, f"{where}.read"),
-                    read_top=_int(item.get("read_top", default_top), 0, cfg.max_read_top, f"{where}.read_top"),
-                    max_results=_int(item.get("max_results", max_results), 1, max_results_cap,
-                                     f"{where}.max_results"),
-                    time_range=None if tr is None else _choice(tr, TIME_RANGES, f"{where}.time_range"),
-                )
+            plan = QueryPlan(
+                index=len(plans),
+                query=q,
+                route=q_route,
+                providers=prov,
+                read=_choice(item.get("read", read), READ_DEPTHS, f"{where}.read"),
+                read_top=_int(item.get("read_top", default_top), 0, cfg.max_read_top, f"{where}.read_top"),
+                max_results=_int(item.get("max_results", max_results), 1, max_results_cap,
+                                 f"{where}.max_results"),
+                time_range=None if tr is None else _choice(tr, TIME_RANGES, f"{where}.time_range"),
             )
+            # The same search twice is sent once. "The same" is everything the
+            # provider request is built from: time_range and max_results too (two
+            # queries differing only there used to be dropped silently). Entries
+            # differing only in how much to read keep the stronger setting.
+            key = (q, tuple(prov) if prov else None, q_route, plan.time_range, plan.max_results)
+            first = seen.get(key)
+            if first is not None:
+                if plan.read != "none" and plan.read_top > 0:
+                    wanted = first.read_top if first.read != "none" else 0
+                    first.read = max(first.read, plan.read, key=READ_DEPTHS.index)
+                    first.read_top = max(wanted, plan.read_top)
+                continue
+            seen[key] = plan
+            plans.append(plan)
     options = {"route": route, "read": read, "read_order": read_order, "max_results": max_results,
                "time_range": time_range}
     if preferred_extractor is not None:
@@ -391,7 +399,7 @@ class ResearchEngine:
         live = self._budgets.get(job["job_id"])
         calls = live.calls if live else job["calls_used"]
         credits = live.credits if live else job["credits_used"]
-        reads = live.reads if live else job["reads_done"]
+        reads = live.reads if live else job["reads_done"]  # claimed (in flight included)
         out: dict[str, Any] = {
             "job_id": job["job_id"],
             "status": job["status"],
@@ -402,7 +410,7 @@ class ResearchEngine:
             "progress": {
                 "queries_total": job["queries_total"],
                 "queries_done": job["queries_done"],
-                "reads_done": reads,
+                "reads_done": job["reads_done"],
                 "sources": job["sources_count"],
             },
             "budget": {
@@ -468,7 +476,7 @@ class ResearchEngine:
         )
         budget = self._budgets.get(job_id)
         if after == RUNNING and budget is not None:
-            budget.stop(STOP_CANCELLED, "cancelled by the client")
+            budget.cancel("cancelled by the client")
         out = await self.status(client_id, job_id)
         if after is None:
             out["message"] = "the job had already finished; nothing to cancel"
@@ -500,6 +508,7 @@ class ResearchEngine:
                     "sources_count": 0, "package_chars": 0}
         usage_id: int | None = None
         error: dict[str, Any] | None = None
+        stored: list[bool] = []  # non-empty once the sources of the search phase are in the store
         try:
             # The claim-time snapshot can be stale: a cancel that landed after
             # `kick` claimed the job but before this task registered its budget
@@ -518,6 +527,7 @@ class ResearchEngine:
             counters["sources_count"] = len(sources)
             if sources:
                 await anyio.to_thread.run_sync(lambda: self.store.add_sources(job_id, sources))
+                stored.append(True)
                 await anyio.to_thread.run_sync(lambda: self.store.progress(job_id, sources_count=len(sources)))
             order = job["request"].get("read_order") or self.config.read_order
             extractor = job["request"].get("preferred_extractor")
@@ -532,7 +542,7 @@ class ResearchEngine:
         finally:
             bind_budget(None)
             # Synchronous on purpose: this must also complete when the task is cancelled.
-            self._finish(job_id, client_id, usage_id, states, budget, counters, error, started)
+            self._finish(job_id, client_id, usage_id, states, budget, counters, error, started, bool(stored))
 
     async def _search_phase(
         self, job_id: str, client_id: str, usage_id: int, states: list[_QueryState], budget: JobBudget,
@@ -565,6 +575,10 @@ class ResearchEngine:
                     state.error = {"error": "SEARCH_FAILED", "message": "no provider returned results"}
                     if budget.stopped:
                         state.notes.append(f"job stopped during this query ({budget.stopped})")
+                except Exception:  # one query's surprise is that query's error, not the job's
+                    logger.exception("research job %s: query %d failed unexpectedly", job_id, p.index)
+                    state.status = "error"
+                    state.error = {"error": "INTERNAL_ERROR", "message": "this query failed unexpectedly"}
                 else:
                     state.status = "ok"
                     state.results = list(out.results)
@@ -750,8 +764,25 @@ class ResearchEngine:
 
     def _finish(
         self, job_id: str, client_id: str, usage_id: int | None, states: list[_QueryState], budget: JobBudget,
-        counters: dict[str, Any], error: dict[str, Any] | None, started: float,
+        counters: dict[str, Any], error: dict[str, Any] | None, started: float, sources_stored: bool = True,
     ) -> None:
+        for s in states:
+            if s.status == "pending" and s.searched_at:
+                # Cut while its call was out (shutdown, failure of the job): it was
+                # sent and is in the ledger, so it is not "pending".
+                s.status = "error"
+                s.error = {"error": "INTERRUPTED", "message": "the job ended while this query was running"}
+        if not sources_stored:
+            # The job was cut in its search phase. What the finished queries found
+            # is paid for and promised ("evidence gathered so far is kept"), but
+            # sources used to be stored only after every query had returned.
+            try:
+                sources = self._collect_sources(states)
+                if sources:
+                    self.store.add_sources(job_id, sources)
+                    counters["sources_count"] = len(sources)
+            except Exception:
+                logger.exception("research job %s: could not store the sources found so far", job_id)
         ok_queries = [s for s in states if s.status == "ok"]
         budget_limit = budget.stopped if budget.stopped in BUDGET_LIMITS else None
         if error is not None:

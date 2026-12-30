@@ -16,6 +16,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import anyio
+
 from app.providers.base import (
     BaseSearchProvider,
     ErrorCode,
@@ -29,6 +31,7 @@ from app.providers.base import (
 from app.search.normalize import source_domain
 
 CATALOG_TTL_SECONDS = 24 * 3600
+CATALOG_FAILURE_TTL_SECONDS = 60
 TRUNCATION_MARKER = "...(content truncated)"
 EXTRACT_MAX_CHARS = 50_000
 LANGUAGE_MAP = {"zh": "zh-CN", "en": "en"}
@@ -42,6 +45,7 @@ class AnySearchProvider(BaseSearchProvider):
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self._catalog: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._catalog_failed: dict[str, tuple[float, ProviderError]] = {}
 
     def get_capabilities(self) -> dict[str, Any]:
         return {
@@ -67,9 +71,27 @@ class AnySearchProvider(BaseSearchProvider):
         cached = self._catalog.get(domain)
         if cached and time.monotonic() - cached[0] < CATALOG_TTL_SECONDS:
             return cached[1]
-        data, response = await self._request_json("GET", "/v1/sub-domains", params=[("domain", domain)])
-        if not isinstance(data, dict) or data.get("code") != 0:
-            raise self._invalid("catalog envelope", response)
+        failed = self._catalog_failed.get(domain)
+        if failed and time.monotonic() - failed[0] < CATALOG_FAILURE_TTL_SECONDS:
+            raise ProviderError(self.name, failed[1].code, failed[1].message, http_status=failed[1].http_status)
+        for last in (False, True):
+            try:
+                data, response = await self._request_json("GET", "/v1/sub-domains", params=[("domain", domain)])
+                if not isinstance(data, dict) or data.get("code") != 0:
+                    raise self._invalid("catalog envelope", response)
+                break
+            except ProviderError as exc:
+                # The gateway's retry does not reach this lookup (its failure only
+                # downgrades the search), so a 429 / 502 / 503 / 504 gets one more
+                # try here.
+                if not last and exc.retry_after is not None:
+                    await anyio.sleep(exc.retry_after)
+                    continue
+                # Free but unmetered (no QPS slot, no budget row): when it fails,
+                # do not repeat it in front of every search of that domain.
+                self._catalog_failed[domain] = (time.monotonic(), exc)
+                raise
+        self._catalog_failed.pop(domain, None)
         tags: dict[str, Any] = {}
         for group in (data.get("data") or {}).get("domains") or []:
             for sub in group.get("sub_domains") or []:

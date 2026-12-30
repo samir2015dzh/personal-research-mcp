@@ -840,3 +840,110 @@ def test_github_total_timeout_setting():
     assert load_github_settings({"GITHUB_TOTAL_TIMEOUT": "45"}).total_timeout_seconds == 45
     with pytest.raises(ConfigError):
         load_github_settings({"GITHUB_TOTAL_TIMEOUT": "0"})
+
+
+# ---- 0.12.0: findings of the second review -------------------------------------------
+
+SECRET_REPO = "/repos/octo-org/secret-plans"
+
+
+async def test_a_redirect_out_of_the_checked_repository_is_not_followed(svc, reader, gh):
+    """GitHub answers a transferred issue with a 301 to its new repository. The
+    access check was made on the repository asked for; following the redirect
+    with the server's token handed a private repository's issue and comments
+    to a client without a grant."""
+    svc.registry.create("guest", owner_name="测试员", device_label="phone")  # public repositories only
+    gh.on(SECRET_REPO, private_repo(full_name="octo-org/secret-plans", name="secret-plans"))
+    gh.on(f"{REPO}/issues/7", httpx2.Response(301, headers={"location": f"https://api.github.com{SECRET_REPO}/issues/3"}))
+    gh.on(f"{REPO}/issues/7/comments",
+          httpx2.Response(301, headers={"location": f"https://api.github.com{SECRET_REPO}/issues/3/comments"}))
+    gh.on(f"{REPO}/pulls/7/comments",
+          httpx2.Response(301, headers={"location": f"https://api.github.com{SECRET_REPO}/issues/3/comments"}))
+    gh.on(f"{SECRET_REPO}/issues/3", {"number": 3, "title": "PRIVATE-TITLE", "body": "PRIVATE-BODY", "state": "open"})
+    gh.on(f"{SECRET_REPO}/issues/3/comments", [{"id": 1, "user": {"login": "x"}, "body": "PRIVATE-COMMENT"}])
+    payload = await expect("GITHUB_MOVED", reader.get_issues(ctx("guest"), "octo-org", "hello-world", issue_number=7))
+    assert "PRIVATE" not in json.dumps(payload) and "secret-plans" not in json.dumps(payload)
+    await expect("GITHUB_MOVED", reader.get_pr(ctx("guest"), "octo-org", "hello-world", 7, part="comments"))
+    assert not [p for p in gh.paths() if p.startswith(SECRET_REPO)]  # the private repository was never asked
+    with svc.db.connection() as conn:
+        codes = [r[0] for r in conn.execute("SELECT error_code FROM usage_upstream WHERE status = 'error'")]
+    assert codes and set(codes) == {"GITHUB_MOVED"}
+
+
+async def test_a_repository_renamed_while_its_metadata_is_cached_is_looked_up_again(svc, gh):
+    """Only the repository lookup follows redirects. With the old name still in
+    the metadata cache, every other request for a renamed repository got
+    GITHUB_MOVED until the entry expired (up to 10 minutes)."""
+    renamed = "/repos/octo-org/new-name"
+    async with Client(build_mcp(svc)) as client:
+        first = await client.call_tool("github_list_commits", {"owner": "octo-org", "repo": "hello-world"})
+        assert not first.is_error
+        # the repository is renamed: the old name redirects, for the repository and for what is in it
+        gh.on(REPO, httpx2.Response(301, headers={"location": "https://api.github.com/repositories/1296269"}))
+        gh.on("/repositories/1296269", {**fx("repo.json"), "full_name": "octo-org/new-name", "name": "new-name"})
+        gh.on(f"{REPO}/commits",
+              httpx2.Response(301, headers={"location": "https://api.github.com/repositories/1296269/commits"}))
+        gh.on(f"{renamed}/commits", "commits.json")
+        again = await client.call_tool("github_list_commits", {"owner": "octo-org", "repo": "hello-world"})
+        assert not again.is_error
+        payload = json.loads(again.content[0].text)
+        assert payload["repository"] == "octo-org/new-name" and payload["count"] == json.loads(first.content[0].text)["count"]
+        assert gh.paths()[-3:] == [REPO, "/repositories/1296269", f"{renamed}/commits"]
+
+        # an item that really moved (a transferred issue) is still refused, after one fresh lookup
+        gh.on(f"{renamed}/issues/7",
+              httpx2.Response(301, headers={"location": f"https://api.github.com{SECRET_REPO}/issues/3"}))
+        gh.on(f"{renamed}/issues/7/comments",
+              httpx2.Response(301, headers={"location": f"https://api.github.com{SECRET_REPO}/issues/3/comments"}))
+        moved = await client.call_tool("github_get_issues", {"owner": "octo-org", "repo": "hello-world", "issue_number": 7})
+        assert moved.is_error and '"GITHUB_MOVED"' in moved.content[0].text
+    assert not [path for path in gh.paths() if path.startswith(SECRET_REPO)]
+
+
+async def test_a_refusal_does_not_tell_a_renamed_private_repositorys_new_name(svc, reader, gh):
+    svc.registry.create("guest", owner_name="测试员", device_label="phone")
+    gh.on("/repos/octo-org/old-name", httpx2.Response(301, headers={"location": "https://api.github.com/repositories/42"}))
+    gh.on("/repositories/42", private_repo(full_name="octo-org/secret-plans", name="secret-plans"))
+    payload = await expect("GITHUB_REPO_NOT_ALLOWED", reader.get_repo(ctx("guest"), "octo-org", "old-name"))
+    assert payload["repository"] == "octo-org/old-name" and "secret-plans" not in json.dumps(payload)
+
+
+async def test_cached_content_is_not_served_for_another_repository_of_the_same_name(svc, reader, gh):
+    """A private repository is renamed away and a new public one is created
+    under the old name: what was cached for the first (file by commit, PR diff
+    pages) must not be served for the second."""
+    svc.registry.create("owner", owner_name="测试员", device_label="Desktop", github_repos="*")
+    svc.registry.create("guest", owner_name="测试员", device_label="phone")
+    gh.on(REPO, private_repo(id=1))
+    first = await reader.read_file(ctx("owner"), "octo-org", "hello-world", "src/app.py")
+    assert first["private"] is True and first["content"]
+    gh.on(REPO, {**fx("repo.json"), "id": 2})  # the name now belongs to a new, public repository
+    reader._meta.clear()
+    gh.on(f"{REPO}/contents/src/app.py", httpx2.Response(404, json={"message": "Not Found"}))
+    await expect("GITHUB_NOT_FOUND", reader.read_file(ctx("guest"), "octo-org", "hello-world", "src/app.py",
+                                                      ref=first["commit_sha"]))
+
+
+async def test_pr_diff_paging_always_advances(reader, gh):
+    diff = "diff --git a/x b/x\n+héllo 你好\n".encode()
+    gh.on(f"{REPO}/pulls/1347", lambda r: httpx2.Response(200, content=diff))
+    cursor, text = None, ""
+    for _ in range(len(diff) + 1):
+        page = await reader.get_pr(ctx(), "octo-org", "hello-world", 1347, part="diff", cursor=cursor, max_bytes=1)
+        assert page["bytes"] >= 1
+        text += page["diff"]
+        cursor = page["next_cursor"]
+        if not page["has_more"]:
+            break
+    assert text == diff.decode() and cursor is None
+
+
+def test_lines_are_counted_as_git_counts_them():
+    from app.github.text import chunk_lines
+
+    text = "int a;\n\x0c\nint b;\r\nint c;\n"
+    assert chunk_lines(text, None, None, None).total_lines == 4
+    assert chunk_lines(text, 3, 3, None).content == "int b;\r\n"
+    assert chunk_lines('var s = "a\u2028b";\nnext();', None, None, None).total_lines == 2
+    assert chunk_lines("no newline at end", None, None, None).total_lines == 1
+    assert chunk_lines("", None, None, None).total_lines == 0

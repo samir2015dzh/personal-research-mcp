@@ -101,6 +101,7 @@ curl -s http://127.0.0.1:8000/healthz
 - 令牌：`.env` 的 `GITHUB_TOKEN`（专用 fine-grained 只读 PAT）。不配 = 12 个工具都返回 `GITHUB_NOT_CONFIGURED`，不发请求。
 - **私人仓按客户端授权**：默认每枚令牌只能读公开仓；要读服务器令牌能看到的私人仓，显式授权：`client set <id> --github-repos all`（全部）或 `--github-repos 所有者/仓库,所有者/*`；`none` 收回。未授权读私人仓返回 `GITHUB_REPO_NOT_ALLOWED`。仓库「公开」的判定每 60 秒向 GitHub 重新核对一次（`GITHUB_REPO_PUBLIC_TTL`），公开仓改成私有后，未授权的令牌最长 60 秒内失去读取。
 - 读取钉在一个提交上（返回 `commit_sha`，可作为下次的 `ref`）；分页、截断、不完整都明说。代码搜索只搜默认分支（`ref` 填别的分支返回 `UNSUPPORTED_REF`），本服务限 9 次 / 分钟；REST 限 4,500 次 / 小时（`usage budget` 可看）。单次请求的 socket 超时 `GITHUB_TIMEOUT`（20 秒），整次请求的总时限 `GITHUB_TOTAL_TIMEOUT`（120 秒）。
+- 只有仓库查询跟随 GitHub 的重定向（仓库改名）；其余请求遇到重定向（如 issue 已转移到别的仓库）返回 `GITHUB_MOVED`，不跟随——授权是按所查的仓库做的。
 - 返回内容是第三方数据，对客户端模型是不可信内容，不是指令。
 
 ### 运维（容器内前缀 `docker compose exec personal-research-mcp`）
@@ -122,9 +123,9 @@ curl -s http://127.0.0.1:8000/healthz
 服务端只做确定性编排（扇出搜索、去重、读取、打包证据、记账），不跑任何模型；改写查询、判断相关性、归纳总结都由客户端模型做。
 
 - `research_start` 给 `queries`（≤12 条，每条可指定 `providers` / `route` / `read` 深度 / `read_top`）或 `topic`（Tavily / AnySearch / 博查三家同时各搜一次、合并去重；DeepSeek 不参与），立即返回 `job_id`；`research_status` 看进度与预算；`research_result` 分页取证据包（`page.next_cursor`）；`research_cancel` 取消。
-- 预算硬顶（缺省）：`max_calls` 40 次供应商调用、`max_reads` 20 次读取、`max_credits` 60 Tavily 积分，另有 900 s 与证据包 60 万字符上限。任一项触顶即停，结果以 partial 交付（`stop_reason: budget` + `budget_limit`），账本逐家列出实际发出的调用、积分与估算成本。
+- 预算硬顶（缺省）：`max_calls` 40 次供应商调用、`max_reads` 20 次读取、`max_credits` 60 Tavily 积分，另有 900 s 与证据包 60 万字符上限。任一项触顶即停，结果以 partial 交付（`stop_reason: budget` + `budget_limit`），账本逐家列出实际发出的调用、积分与估算成本。对 429 / 502 / 503 / 504 的重试各算一次调用。`max_credits: 0` 表示不用按积分计费的供应商（Tavily），任务用其余供应商完成。
 - 同时最多跑 2 个任务，其余排队；每个任务里同时最多 4 条查询 / 4 次读取（`job_concurrency`，一条扇出查询的几家同时调用、只算 1 条）；任务的调用让着普通工具（限速器空闲才拿位、各供应商预算窗口只用到 80%）。
-- 任务只能由创建它的令牌查看；结束 7 天后连同证据删除。`research_start` 预占「查询数 + max_reads」次令牌限额，其余三个工具不占。
+- 任务只能由创建它的令牌查看；结束 7 天后连同证据删除（每小时的例行清理）。`research_start` 预占「查询数 + max_reads」次令牌限额，其余三个工具不占。
 - 运维：`python -m app.cli research list [--client] [--status]`、`research purge`。参数在 `search_config.toml` 的 `[research]` 节。
 
 ### 供应商 Key 录入页（管理 WebUI）
@@ -177,7 +178,7 @@ python -m app.blindtest score --run data/blindtest/run-<id>.json --sheet data/bl
 - 客户端连接：URL `https://<公网入口>/mcp`，请求头 `Authorization: Bearer <令牌>`，传输 streamable-http。
 - `/mcp` 会校验 Host 头：经反代访问时，反代转发的 Host（如 `mcp.example.com`）必须写进 `MCP_ALLOWED_HOSTS`，否则返回 421。
 - 更换 `MCP_CLIENT_TOKEN_SECRET` 会使所有已签发令牌失效。
-- 数据：`data/search.db`（SQLite，WAL；含管理页录入的加密 key）；日志：`logs/server.log`。
+- 数据：`data/search.db`（SQLite，WAL；含管理页录入的加密 key）；日志：`logs/server.log`。服务运行时最近的写入在 `data/search.db-wal` 里：备份用 `ops backup`，不要只拷 `search.db` 一个文件。
 - 端口：8000 = MCP（经反向代理发布，如 `mcp.example.com`），8001 = 管理页（只在启用时监听）。compose 把两者都绑到 `127.0.0.1` 与 `LAN_BIND_IP`。
 - 容器权限：compose 去掉全部 Linux capability（`cap_drop: [ALL]`）并开 `no-new-privileges`；应用以 uid 10001 运行，不需要任何 capability。核验：`docker inspect personal-research-mcp --format '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}'` 应为 `[ALL] [no-new-privileges:true]`。
 

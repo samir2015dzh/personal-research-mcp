@@ -1215,3 +1215,36 @@ async def test_revoke_audit_names_the_sso_user(sso_services):
     r = await c.post("/clients/phone-a/revoke", data={"csrf": csrf_of(page), "confirm_revoke": "yes"})
     assert r.status_code == 303
     assert audit_rows(sso_services, "client_revoked") == ["phone-a · SSO alice"]
+
+
+# ---- 0.12.0 --------------------------------------------------------------------------------
+
+async def test_login_throttle_holds_against_a_parallel_burst(admin_services, monkeypatch):
+    """The limit was checked before the awaits and the failure counted after
+    them: 60 parallel guesses were all verified (10 allowed), and the right
+    password hidden in such a burst logged in."""
+    import anyio
+
+    import app.admin.app as mod
+
+    verified = []
+    real = mod.verify_password
+
+    def counting(password, stored):
+        verified.append(password)
+        return real(password, stored)
+
+    monkeypatch.setattr(mod, "verify_password", counting)
+    c = client_for(build_admin_app(admin_services))
+    statuses, cookies = [], []
+
+    async def one(i):
+        r = await login(c, PASSWORD if i == 39 else f"wrong guess number {i}")
+        statuses.append(r.status_code)
+        if "set-cookie" in r.headers:
+            cookies.append(i)
+
+    async with anyio.create_task_group() as tg:
+        for i in range(40):
+            tg.start_soon(one, i)
+    assert len(verified) == 10 and statuses.count(429) == 30 and not cookies

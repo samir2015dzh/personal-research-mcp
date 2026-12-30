@@ -269,8 +269,13 @@ class UsageService:
             )
             return int(cur.lastrowid)
 
+    def discard_upstream(self, upstream_id: int) -> None:
+        """Take back a reservation whose call is not going to be sent."""
+        with self.db.write() as conn:
+            conn.execute("DELETE FROM usage_upstream WHERE id = ? AND status = ?", (upstream_id, UP_PENDING))
+
     def finish_upstream(self, upstream_id: int, outcome: UpstreamOutcome) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "UPDATE usage_upstream SET status = ?, http_status = ?, error_code = ?, latency_ms = ?, "
                 "result_count = ?, billed_units = ?, estimated_cost = ? WHERE id = ?",
@@ -289,7 +294,7 @@ class UsageService:
     def record_cache_hit(
         self, *, usage_id: int | None, client_id: str, provider: str, operation: str, request_hash: str, result_count: int
     ) -> None:
-        with self.db.connection() as conn:
+        with self.db.write() as conn:
             conn.execute(
                 "INSERT INTO usage_upstream (usage_id, created_at, client_id, provider, operation, status, "
                 "cache_hit, request_hash, result_count, billed_units, estimated_cost) "

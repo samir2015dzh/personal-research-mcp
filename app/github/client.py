@@ -87,6 +87,8 @@ class CallContext:
     usage_id: int | None = None
     requests: int = 0
     providers: list[str] = field(default_factory=list)
+    # repositories this call resolved from the metadata cache (see GitHubReader.forget_cached)
+    cached_repos: list[tuple[str, str]] = field(default_factory=list)
 
     def used(self, provider: str) -> None:
         self.requests += 1
@@ -188,10 +190,16 @@ class GitHubClient:
         accept: str = ACCEPT_JSON,
         search: bool = False,
         max_bytes: int | None = None,
+        follow_redirects: bool = False,
     ) -> GitHubResponse:
         """GET `path` (relative to the API root). Raises GitHubError on any failure.
 
         max_bytes: refuse (GITHUB_FILE_TOO_LARGE) bodies larger than this.
+        follow_redirects: only for a request whose RESPONSE the caller checks
+        access on (the repository lookup). Everything else is requested under a
+        repository that was already checked, and a redirect can leave it: GitHub
+        answers a transferred issue with a 301 to its new repository, which may
+        be private. Such a redirect is refused (GITHUB_MOVED), never followed.
         """
         if not self.configured:
             raise not_configured()
@@ -207,6 +215,14 @@ class GitHubClient:
                 response = await self._send(url, clean_params, accept, max_bytes)
                 outcome.http_status = response.status
                 if response.status in (301, 302, 307, 308):
+                    if not follow_redirects:
+                        outcome.error_code = "GITHUB_MOVED"
+                        raise GitHubError(
+                            "GITHUB_MOVED",
+                            "GitHub answered with a redirect: this item has moved (for example an issue "
+                            "transferred to another repository). The redirect is not followed.",
+                            http_status=response.status,
+                        )
                     location = response.headers.get("location", "")
                     target = httpx2.URL(url).join(location)
                     if target.scheme != "https" or target.netloc.decode().lower() != self._api_host:

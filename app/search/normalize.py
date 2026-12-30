@@ -48,8 +48,16 @@ def normalize_url(url: str) -> str:
     path = re.sub(r"/{2,}", "/", parts.path or "/")
     if len(path) > 1:
         path = path.rstrip("/")
+    # surrogateescape: query strings are bytes, not necessarily UTF-8 (GBK on older
+    # Chinese sites). Decoding with "replace" turned every such value into the same
+    # U+FFFD run, so different pages shared one key and were dropped as duplicates.
     query = urlencode(
-        sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _TRACKING_PARAMS.match(k))
+        sorted(
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True, errors="surrogateescape")
+            if not _TRACKING_PARAMS.match(k)
+        ),
+        errors="surrogateescape",
     )
     # http and https copies of one page are the same page for de-duplication.
     if scheme == "http":
@@ -79,7 +87,11 @@ def to_utc_iso(value: str | None, *, naive_tz: timezone = UTC) -> str | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=naive_tz)
-    return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    try:
+        return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (OverflowError, ValueError):
+        # 0001-01-01T00:00:00+08:00 (a backend's "no date") is before year 1 in UTC.
+        return None
 
 
 def time_range_start(time_range: str, now: datetime | None = None) -> datetime:

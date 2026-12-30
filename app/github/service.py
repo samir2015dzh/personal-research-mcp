@@ -233,6 +233,19 @@ class RepoMeta:
     has_wiki: bool
     data: dict[str, Any]
 
+    @property
+    def repo_id(self) -> int | None:
+        value = self.data.get("id")
+        return value if isinstance(value, int) else None
+
+    @property
+    def cache_id(self) -> tuple[int | None, str]:
+        """Key for cached content of this repository. The name alone is not an
+        identity: a private repository can be renamed and a new public one
+        created under the old name, and content cached for the first must not
+        be served for the second."""
+        return (self.repo_id, self.full_name.lower())
+
 
 class _LRU:
     def __init__(self, max_items: int):
@@ -329,6 +342,18 @@ class GitHubReader:
         }
 
     # ---- shared steps ---------------------------------------------------------------
+    def forget_cached(self, ctx: CallContext) -> bool:
+        """Drop the repository metadata this call took from the cache; True if
+        there was any. For GITHUB_MOVED: only the repository lookup follows
+        redirects, so a repository renamed or transferred while its metadata is
+        cached answers every other request with a redirect until the entry
+        expires. Looked up again, the call is made (and its access checked)
+        under the current name."""
+        keys, ctx.cached_repos = ctx.cached_repos, []
+        for key in keys:
+            self._meta.items.pop(key, None)
+        return bool(keys)
+
     async def repo_meta(self, ctx: CallContext, owner: str, repo: str) -> RepoMeta:
         if not self.configured:
             raise not_configured()
@@ -337,8 +362,11 @@ class GitHubReader:
         hit = self._meta.get(key)
         if hit and hit[0] > self.monotonic():
             meta = hit[1]
+            ctx.cached_repos.append(key)
         else:
-            data = (await self.client.get(ctx, f"/repos/{q(owner)}/{q(repo)}")).json() or {}
+            # The one request that follows redirects (a renamed repository): what it
+            # returns is the repository the access check below is made on.
+            data = (await self.client.get(ctx, f"/repos/{q(owner)}/{q(repo)}", follow_redirects=True)).json() or {}
             full = str(data.get("full_name") or f"{owner}/{repo}")
             o, _, r = full.partition("/")
             meta = RepoMeta(
@@ -363,7 +391,9 @@ class GitHubReader:
                     "GITHUB_REPO_NOT_ALLOWED",
                     "this is a private repository and this client token has not been granted it "
                     "(ask the server admin: `client set <id> --github-repos ...`)",
-                    repository=meta.full_name,
+                    # As asked, not meta.full_name: after a rename the lookup resolves the
+                    # old name, and the refusal must not tell the repository's new one.
+                    repository=f"{owner}/{repo}",
                 )
         return meta
 
@@ -438,7 +468,7 @@ class GitHubReader:
     async def _tree_entries(
         self, ctx: CallContext, meta: RepoMeta, commit: str, path: str, recursive: bool
     ) -> tuple[list[dict[str, Any]], bool, str | None]:
-        key = (meta.full_name.lower(), commit, path, recursive)
+        key = (meta.cache_id, commit, path, recursive)
         cached = self._trees.get(key)
         if cached is not None:
             return cached
@@ -548,7 +578,7 @@ class GitHubReader:
 
     # ---- github_read_file -----------------------------------------------------------
     async def _file_blob(self, ctx: CallContext, meta: RepoMeta, commit: str, path: str) -> dict[str, Any]:
-        key = (meta.full_name.lower(), commit, path)
+        key = (meta.cache_id, commit, path)
         cached = self._files.get(key)
         if cached is not None:
             return cached
@@ -842,6 +872,13 @@ class GitHubReader:
             if offset > len(body):
                 raise invalid("cursor is beyond the end of the diff")
             end = _utf8_boundary(body, offset + budget)
+            if end <= offset < len(body):
+                # The budget is smaller than the character at the cursor: return that one
+                # character whole. An empty page whose next_cursor equals its cursor would
+                # send a client that follows cursors round in circles.
+                end = offset + 1
+                while end < len(body) and (body[end] & 0xC0) == 0x80:
+                    end += 1
             text = body[offset:end].decode("utf-8", errors="replace")
             has_more = end < len(body)
             return {**head, "diff": text, "offset": offset, "bytes": end - offset, "total_bytes": len(body),
@@ -886,7 +923,7 @@ class GitHubReader:
         fetches it; follow-up pages reuse that copy for PR_DIFF_TTL_SECONDS, so
         paging does not download the diff again per page and every page cuts
         the same bytes."""
-        key = (meta.full_name.lower(), pull_number)
+        key = (meta.cache_id, pull_number)
         if reuse:
             hit = self._diffs.get(key)
             if hit is not None and hit[0] > self.monotonic():
@@ -1021,7 +1058,7 @@ class GitHubReader:
             raise GitHubError("WIKI_DISABLED", f"{meta.full_name} has its wiki turned off", status="disabled")
         if self.wiki is None:  # pragma: no cover - always wired by the container
             raise GitHubError("WIKI_UNAVAILABLE", "wiki reading is not available on this server")
-        checkout = await self.wiki.checkout(meta.owner, meta.repo, private=meta.private)
+        checkout = await self.wiki.checkout(meta.owner, meta.repo, private=meta.private, repo_id=meta.repo_id)
         head = {**self._head(meta), **checkout.describe()}
         if not page:
             pages = await anyio.to_thread.run_sync(checkout.pages)
@@ -1038,8 +1075,8 @@ class GitHubReader:
             chunk = chunk_lines(text, start_line, end_line, max_bytes)
         except ChunkError as exc:
             raise invalid(str(exc)) from None
-        rel = found.relative_to(checkout.path).as_posix()
-        whole = chunk.start_line <= 1 and not chunk.truncated
+        rel = found.relative_to(checkout.path.resolve()).as_posix()  # find() returns resolved paths
+        whole = chunk.start_line <= 1 and not chunk.truncated and (end_line is None or end_line >= chunk.total_lines)
         return {**head, "page": checkout.page_name(rel), "file": rel, "encoding": encoding,
                 **chunk.as_dict(), "complete": whole, "note": UNTRUSTED_NOTE}
 
